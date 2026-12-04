@@ -1,0 +1,59 @@
+filters:
+  and:
+    - file.ext == "md"
+    - note.archived != true
+    - note.role == "item"
+formulas:
+  card: file.asLink(if(note.key, note.key + " · " + note.title, note.title))
+  prio: if(note.priority == "critical", "🔴 Critical", if(note.priority == "high", "🟠 High", if(note.priority == "medium", "🟡 Medium", "⚪ Low")))
+properties:
+  formula.card:
+    displayName: Item
+  note.type:
+    displayName: Type
+  note.status:
+    displayName: Status
+  note.stage:
+    displayName: Stage
+  formula.prio:
+    displayName: Priority
+  note.parent:
+    displayName: Parent
+  note.areas:
+    displayName: Areas
+  note.dependsOn:
+    displayName: Depends On
+views:
+  - type: table
+    name: All Items
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.prio
+      - parent
+      - areas
+      - dependsOn
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: kanban
+    name: By Stage
+    groupBy:
+      property: stage
+      direction: ASC
+    groupOrder:
+      - unstarted
+      - ready
+      - active
+      - review
+      - terminal
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.prio
+      - parent
+    sort:
+      - property: file.mtime
+        direction: DESC

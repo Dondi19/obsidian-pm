@@ -1,0 +1,66 @@
+filters:
+  and:
+    - file.ext == "md"
+    - note.archived != true
+    - note.parent == this.file.asLink() || list(note.areas).flat().contains(this.file.asLink()) || note.project == this.file.asLink() || note.release == this.file.asLink()
+formulas:
+  card: file.asLink(if(note.key, note.key + " · " + note.title, note.title))
+  prio: if(note.priority == "critical", "🔴 Critical", if(note.priority == "high", "🟠 High", if(note.priority == "medium", "🟡 Medium", "⚪ Low")))
+  progressBar: if(note.progress != null, note.progress + " %", "—")
+properties:
+  formula.card:
+    displayName: Item
+  note.type:
+    displayName: Type
+  note.status:
+    displayName: Status
+  formula.progressBar:
+    displayName: Progress
+  formula.prio:
+    displayName: Priority
+  note.dependsOn:
+    displayName: Depends On
+views:
+  - type: table
+    name: All Linked
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.progressBar
+      - formula.prio
+      - dependsOn
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Open Work
+    filters: note.stage != "terminal" && note.role != "decision"
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.progressBar
+      - formula.prio
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Completed
+    filters: note.stage == "terminal" && note.role != "decision"
+    order:
+      - formula.card
+      - type
+      - status
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Decisions
+    filters: note.role == "decision"
+    order:
+      - formula.card
+      - status
+    sort:
+      - property: file.mtime
+        direction: DESC

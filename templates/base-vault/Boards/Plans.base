@@ -1,0 +1,60 @@
+filters:
+  and:
+    - file.ext == "md"
+    - note.archived != true
+    - note.role == "container"
+formulas:
+  card: file.asLink(note.title)
+  prio: if(note.priority == "critical", "🔴 Critical", if(note.priority == "high", "🟠 High", if(note.priority == "medium", "🟡 Medium", "⚪ Low")))
+  progressBar: if(note.progress != null, note.progress + " %", "—")
+properties:
+  formula.card:
+    displayName: Plan
+  note.type:
+    displayName: Type
+  note.status:
+    displayName: Status
+  note.stage:
+    displayName: Stage
+  formula.progressBar:
+    displayName: Progress
+  formula.prio:
+    displayName: Priority
+  note.parent:
+    displayName: Parent
+  note.areas:
+    displayName: Areas
+views:
+  - type: table
+    name: All Plans
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.progressBar
+      - formula.prio
+      - parent
+      - areas
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: kanban
+    name: By Stage
+    groupBy:
+      property: stage
+      direction: ASC
+    groupOrder:
+      - unstarted
+      - ready
+      - active
+      - review
+      - terminal
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.progressBar
+      - formula.prio
+    sort:
+      - property: file.mtime
+        direction: DESC

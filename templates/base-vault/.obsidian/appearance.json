@@ -1,0 +1,6 @@
+{
+  "showRibbon": true,
+  "enabledCssSnippets": [
+    "pm-cockpit"
+  ]
+}

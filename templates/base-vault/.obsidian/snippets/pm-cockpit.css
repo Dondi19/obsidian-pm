@@ -1,0 +1,190 @@
+/* Obsidian PM & Project Brain — Clean Linear-inspired Cockpit & Wiki Styling (0 plugins required) */
+
+/* 1. Full-width pages for Cockpit & Boards */
+.markdown-source-view.pm-wide,
+.markdown-preview-view.pm-wide {
+  --file-line-width: 1480px;
+}
+
+.pm-wide .markdown-preview-sizer,
+.pm-wide .cm-sizer {
+  max-width: 100% !important;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+/* Readable width for Wiki prose pages */
+.markdown-source-view.pm-wiki,
+.markdown-preview-view.pm-wiki {
+  --file-line-width: 1180px;
+}
+
+.pm-wiki .markdown-preview-sizer,
+.pm-wiki .cm-sizer {
+  max-width: 1180px !important;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+/* 2. Compact top navigation strip */
+.pm-wide .callout[data-callout="abstract"],
+.pm-wiki .callout[data-callout="abstract"] {
+  padding: 8px 14px;
+  margin-top: 4px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+
+.pm-wide .callout[data-callout="abstract"] .callout-title,
+.pm-wiki .callout[data-callout="abstract"] .callout-title {
+  display: none;
+}
+
+.pm-wide .callout[data-callout="abstract"] .callout-content p,
+.pm-wiki .callout[data-callout="abstract"] .callout-content p {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+/* 3. Clean embedded Bases */
+.pm-cockpit .internal-embed.bases-embed,
+.pm-wiki .internal-embed.bases-embed,
+.pm-wide .internal-embed.bases-embed {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  padding: 10px;
+  background: var(--background-primary-alt);
+  margin-bottom: 20px;
+}
+
+.pm-cockpit h2,
+.pm-wiki h2 {
+  margin-top: 26px;
+  margin-bottom: 10px;
+  font-size: 1.12rem;
+  letter-spacing: 0.01em;
+}
+
+/* 4. Hero Banner */
+.pm-wiki .callout[data-callout="hero"] {
+  border: 1px solid rgba(124, 108, 255, 0.35);
+  border-radius: 14px;
+  padding: 18px 22px;
+  background: linear-gradient(
+    135deg,
+    rgba(99, 102, 241, 0.14) 0%,
+    rgba(16, 185, 129, 0.08) 55%,
+    rgba(14, 165, 233, 0.08) 100%
+  );
+  margin-bottom: 18px;
+}
+
+.pm-wiki .callout[data-callout="hero"] .callout-title {
+  font-size: 1.12rem;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.pm-wiki .callout[data-callout="hero"] .callout-content p {
+  margin: 0;
+  line-height: 1.55;
+  opacity: 0.92;
+}
+
+/* 5. KPI Stat Cards Row & Multi-Column Grid */
+.pm-cockpit .callout[data-callout="kpi-row"],
+.pm-wiki .callout[data-callout="kpi-row"],
+.pm-wiki .callout[data-callout="wiki-grid"] {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0 0 22px 0;
+}
+
+.pm-cockpit .callout[data-callout="kpi-row"] > .callout-title,
+.pm-wiki .callout[data-callout="kpi-row"] > .callout-title,
+.pm-wiki .callout[data-callout="wiki-grid"] > .callout-title {
+  display: none;
+}
+
+.pm-cockpit .callout[data-callout="kpi-row"] > .callout-content,
+.pm-wiki .callout[data-callout="kpi-row"] > .callout-content {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  padding: 0;
+}
+
+.pm-wiki .callout[data-callout="wiki-grid"] > .callout-content {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 14px;
+  padding: 0;
+}
+
+.pm-cockpit .callout[data-callout="kpi-row"] .callout,
+.pm-wiki .callout[data-callout="kpi-row"] .callout,
+.pm-wiki .callout[data-callout="wiki-grid"] .callout {
+  margin: 0;
+  border-radius: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.pm-cockpit .callout[data-callout="kpi-row"] .callout-title,
+.pm-wiki .callout[data-callout="kpi-row"] .callout-title {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.78;
+  margin-bottom: 6px;
+}
+
+.pm-cockpit .callout[data-callout="kpi-row"] .callout-content p,
+.pm-wiki .callout[data-callout="kpi-row"] .callout-content p {
+  margin: 0;
+  font-size: 1.24rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.pm-cockpit .callout[data-callout="kpi-row"] .callout-content em,
+.pm-wiki .callout[data-callout="kpi-row"] .callout-content em {
+  display: block;
+  font-style: normal;
+  font-size: 0.8rem;
+  font-weight: 400;
+  opacity: 0.75;
+  margin-top: 3px;
+}
+
+/* 6. Mermaid diagrams frame */
+.pm-wiki .mermaid {
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  padding: 16px;
+  overflow-x: auto;
+  margin: 12px 0 18px 0;
+}
+
+/* 7. Subtle de-emphasis of raw storage folders in File Explorer */
+.nav-folder-title[data-path="tracker"],
+.nav-folder-title[data-path="Templates"],
+.nav-folder-title[data-path="Boards"] {
+  opacity: 0.6;
+  font-size: 0.86em;
+}
+
+.nav-folder-title[data-path="tracker"]:hover,
+.nav-folder-title[data-path="Templates"]:hover,
+.nav-folder-title[data-path="Boards"]:hover {
+  opacity: 1;
+}

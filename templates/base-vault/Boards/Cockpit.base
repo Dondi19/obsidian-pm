@@ -1,0 +1,108 @@
+filters:
+  and:
+    - file.ext == "md"
+    - note.archived != true
+    - note.role == "container" || note.role == "item" || note.role == "decision"
+formulas:
+  card: file.asLink(if(note.key, note.key + " · " + note.title, note.title))
+  prio: if(note.priority == "critical", "🔴 Critical", if(note.priority == "high", "🟠 High", if(note.priority == "medium", "🟡 Medium", "⚪ Low")))
+  action: if(note.role == "decision" && note.stage != "terminal", "⚖️ Decision", if(note.role == "container" && note.stage == "unstarted", "Gate 1 · Approve", if(note.role == "container" && note.stage == "review", "Gate 2 · Accept", if(note.requireGate2 == true && note.stage == "review", "Gate 2 · High-Risk", note.status))))
+  progressBar: if(note.progress != null, note.progress + " %", "—")
+properties:
+  formula.card:
+    displayName: Item
+  note.type:
+    displayName: Type
+  note.status:
+    displayName: Status
+  formula.prio:
+    displayName: Priority
+  formula.action:
+    displayName: Action
+  formula.progressBar:
+    displayName: Progress
+  note.parent:
+    displayName: Parent
+  note.areas:
+    displayName: Areas
+  note.agentPhase:
+    displayName: Phase
+views:
+  - type: table
+    name: Waiting on Human
+    filters:
+      or:
+        - note.role == "decision" && note.stage != "terminal"
+        - note.role == "container" && (note.stage == "unstarted" || note.stage == "review")
+        - note.role == "item" && note.requireGate2 == true && note.stage == "review"
+    order:
+      - formula.action
+      - formula.card
+      - type
+      - status
+      - formula.progressBar
+      - areas
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Active Plans
+    filters: note.role == "container" && (note.stage == "ready" || note.stage == "active" || note.stage == "review")
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.progressBar
+      - formula.prio
+      - areas
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Active Work
+    filters: note.role == "item" && (note.stage == "active" || note.stage == "review")
+    order:
+      - formula.card
+      - type
+      - status
+      - agentPhase
+      - formula.prio
+      - parent
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Wiki Sync Pending
+    filters: note.stage == "terminal" && note.wikiSync == "pending"
+    order:
+      - formula.card
+      - type
+      - areas
+      - parent
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Backlog & Ready
+    filters: note.role == "item" && (note.stage == "unstarted" || note.stage == "ready")
+    order:
+      - formula.card
+      - type
+      - status
+      - formula.prio
+      - parent
+      - areas
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Decisions
+    filters: note.role == "decision"
+    order:
+      - formula.card
+      - status
+      - areas
+      - parent
+    sort:
+      - property: file.mtime
+        direction: DESC
