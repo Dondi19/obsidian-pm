@@ -165,7 +165,59 @@
   margin-top: 3px;
 }
 
-/* 6. Mermaid diagrams frame */
+/* 6. Vertical Visual Milestone Timeline */
+.pm-wiki .callout[data-callout="timeline"] {
+  border: none;
+  border-left: 3px solid rgba(99, 102, 241, 0.55);
+  border-radius: 0;
+  background: transparent;
+  padding: 4px 0 4px 22px;
+  margin: 12px 0 24px 10px;
+}
+
+.pm-wiki .callout[data-callout="timeline"] > .callout-title {
+  display: none;
+}
+
+.pm-wiki .callout[data-callout="timeline"] > .callout-content > .callout {
+  position: relative;
+  margin: 0 0 14px 0;
+  border-radius: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+
+.pm-wiki .callout[data-callout="timeline"] > .callout-content > .callout::before {
+  content: "";
+  position: absolute;
+  left: -31px;
+  top: 16px;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  border: 3px solid var(--background-primary);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.45);
+}
+
+/* 7. Styled ADR / Decision Cards */
+.pm-wiki .callout[data-callout="decision"] {
+  --callout-color: 139, 92, 246;
+  border: 1px solid rgba(139, 92, 246, 0.28);
+  border-left: 3px solid rgba(139, 92, 246, 0.85);
+  border-radius: 10px;
+  background: var(--background-secondary);
+  margin: 10px 0;
+  padding: 10px 14px;
+}
+
+.pm-wiki .callout[data-callout="decision"] .callout-title {
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+
+/* 8. Mermaid diagrams frame */
 .pm-wiki .mermaid {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);

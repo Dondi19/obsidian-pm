@@ -59,6 +59,14 @@ class VaultPM:
     def locked(self):
         return vault_lock(self.vault, self.schema.paths.state_dir)
 
+    def _refresh_views_safe(self) -> None:
+        from .views import render_views
+
+        try:
+            render_views(self, dry_run=False)
+        except (OSError, ValueError):
+            pass
+
     # ------------------------------------------------------------------
     # Reading & querying
     # ------------------------------------------------------------------
@@ -411,6 +419,7 @@ class VaultPM:
                 self._save_sequence_number(next_seq)
             if parent:
                 self._rollup_ancestors(fields)
+            self._refresh_views_safe()
             return self.record(rel_path, fields, note_body)
 
     def update(
@@ -526,8 +535,21 @@ class VaultPM:
                     self._rollup_ancestors(fields)
                     if old_parent and old_parent != fields.get("parent"):
                         self._rollup_ancestors({"parent": old_parent})
+                if any(x is not None for x in (status, parent, archived, areas, wiki_sync)):
+                    self._refresh_views_safe()
 
             return self.record(path, fields, body)
+
+    def start(self, key: str, *, session: str | None = None) -> dict[str, Any]:
+        """Single-call agent lifecycle hook: move note to active stage, set implementing phase, link session."""
+        _, fields, _, _ = self.find(key)
+        spec = self.schema.type_for_note(fields)
+        if spec is None:
+            raise ValueError(f"Unknown type for '{key}'")
+        active_status = spec.first_status_for_stage("active")
+        if not active_status:
+            raise ValueError(f"Type '{spec.name}' has no status mapped to stage 'active'")
+        return self.update(key, status=active_status, phase="implementing", session=session)
 
     def complete(
         self,
@@ -571,6 +593,7 @@ class VaultPM:
             fields["updated"] = utc_now()
             write_note_atomic(self.vault, path, fields, body, previous=previous)
             self._rollup_ancestors(fields)
+            self._refresh_views_safe()
             return {
                 "key": key,
                 "path": path.as_posix(),
@@ -909,18 +932,40 @@ class VaultPM:
         missing_areas = []
         missing_parent = []
         rollup_drift = []
+        orphans = []
+        active_in_progress = []
+        archive_candidates = []
+        in_review_without_artifact = []
 
         for path, fields in active:
             spec = self.schema.type_for_note(fields)
             if not spec:
                 continue
-            entry = {"key": fields.get("key") or path.as_posix(), "type": spec.name, "title": fields.get("title")}
-            if fields.get("role") != spec.role or fields.get("stage") != self.stage_of(fields):
+            stage = self.stage_of(fields)
+            entry = {
+                "key": fields.get("key") or path.as_posix(),
+                "type": spec.name,
+                "status": fields.get("status"),
+                "title": fields.get("title"),
+            }
+            if fields.get("role") != spec.role or fields.get("stage") != stage:
                 stale_shadow.append(entry)
+            if stage == "terminal" and spec.role in ("container", "item"):
+                archive_candidates.append(entry)
+                continue
             if spec.name in self.schema.doctor.require_areas_for and not fields.get("areas"):
                 missing_areas.append(entry)
             if spec.name in self.schema.doctor.require_parent_for and not fields.get("parent"):
                 missing_parent.append(entry)
+            if spec.role == "item":
+                if not fields.get("parent") and not fields.get("parentPlanId") and not fields.get("project") and not fields.get("areas"):
+                    orphans.append(entry)
+                if stage == "active":
+                    active_in_progress.append(
+                        {**entry, "updated": fields.get("updated"), "agentPhase": fields.get("agentPhase")}
+                    )
+                if stage == "review" and not fields.get("completedArtifact") and not fields.get("landedCommit"):
+                    in_review_without_artifact.append(entry)
 
             if spec.role == "container" and spec.rollup and self.stage_of(fields) != "terminal":
                 c_link = wiki_link(path)
@@ -1009,6 +1054,10 @@ class VaultPM:
                 "inboxNotes": len(inbox_notes),
                 "viewsOutOfDate": len(views_check["changedFiles"]),
                 "wikiSyncPending": len(wiki_pending),
+                "orphans": len(orphans),
+                "activeInProgress": len(active_in_progress),
+                "archiveCandidates": len(archive_candidates),
+                "inReviewWithoutArtifact": len(in_review_without_artifact),
             },
             "missingFolders": missing_folders,
             "staleShadowFields": stale_shadow,
@@ -1019,4 +1068,8 @@ class VaultPM:
             "inboxNotes": inbox_notes,
             "viewsOutOfDate": views_check["changedFiles"],
             "wikiSyncPending": wiki_pending,
+            "orphans": orphans,
+            "activeInProgress": active_in_progress,
+            "archiveCandidates": archive_candidates,
+            "inReviewWithoutArtifact": in_review_without_artifact,
         }

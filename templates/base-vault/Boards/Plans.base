@@ -58,3 +58,15 @@ views:
     sort:
       - property: file.mtime
         direction: DESC
+  - type: table
+    name: Completed History
+    filters: note.stage == "terminal"
+    order:
+      - formula.card
+      - type
+      - status
+      - parent
+      - areas
+    sort:
+      - property: file.mtime
+        direction: DESC

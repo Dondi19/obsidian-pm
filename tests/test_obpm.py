@@ -107,14 +107,45 @@ def test_minimal_workflow_gates_dependencies_rollup_and_wiki_sync(tmp_path: Path
     pm.update(plan["id"], wiki_sync="synced")
     assert pm.wiki_queue() == []
 
-    # Render views populates KPI & Mermaid map cleanly
-    rv = render_views(pm, dry_run=False)
-    assert "Start.md" in rv["changedFiles"]
-    assert "wiki/Project-Map.md" in rv["changedFiles"]
+    # Views were already auto-refreshed on new/update/complete
+    rv = render_views(pm, dry_run=True)
+    assert rv["changedFiles"] == []
     map_text = (vault / "wiki" / "Project-Map.md").read_text(encoding="utf-8")
     assert "Onboarding Flow" in map_text
     assert "⚙️ Operations" in map_text
-    assert pm.doctor()["healthy"] is True
+    doc = pm.doctor()
+    assert doc["healthy"] is True
+    assert doc["summary"]["archiveCandidates"] >= 1
+
+
+def test_start_hook_and_extended_doctor_audit(tmp_path: Path) -> None:
+    vault = tmp_path / "hooks"
+    init_vault(vault, name="Hook Test", prefix="HK", locale="en")
+    pm = VaultPM(vault)
+
+    # Create an orphan task (no parent, no area)
+    orphan = pm.new("task", "Standalone task", status="to-do")
+    started = pm.start(orphan["key"], session="agy:sess-42")
+    assert started["status"] == "in-progress"
+    assert started["stage"] == "active"
+    assert started["agentPhase"] == "implementing"
+    assert started["sessions"] == ["agy:sess-42"]
+
+    doc1 = pm.doctor()
+    assert doc1["summary"]["orphans"] == 1
+    assert doc1["summary"]["activeInProgress"] == 1
+
+    # Moving to review without an artifact surfaces in doctor
+    pm.update(orphan["key"], status="in-review")
+    doc2 = pm.doctor()
+    assert doc2["summary"]["inReviewWithoutArtifact"] == 1
+
+    # Completing with artifact clears inReviewWithoutArtifact and adds archiveCandidate
+    pm.complete(orphan["key"], artifact="commit:abc123")
+    doc3 = pm.doctor()
+    assert doc3["summary"]["inReviewWithoutArtifact"] == 0
+    assert doc3["summary"]["archiveCandidates"] == 1
+    assert doc3["healthy"] is True
 
 
 def test_custom_real_estate_domain_without_code_changes(tmp_path: Path) -> None:

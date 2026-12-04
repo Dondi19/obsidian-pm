@@ -29,8 +29,11 @@ This single call gives you:
 ### 2. Core Commands (Always Use `obpm` Instead of Hand-Editing Frontmatter)
 - **Inspect:** `obpm schema`, `obpm list [--type T] [--stage S] [--area A] [--field k=v]`, `obpm get <KEY>`, `obpm ready`, `obpm wiki-queue`
 - **Create:** `obpm new <type> "<title>" [--parent P] [--area A] [--depends-on D] [--priority P] [--status S] [--field k=v] [--body-file F | --body-stdin]`
-- **Update:** `obpm status <KEY> <status>`, `obpm phase <KEY> <phase>`, `obpm comment <KEY> "..."`, `obpm link-session <KEY> "<host>:<id>"`, `obpm update <KEY> [--field k=v] [--parent P] [--area A] ...`
-- **Complete:** `obpm complete <KEY> [--artifact <commit-or-link>] [--require-gate2]`
+- **Agent Lifecycle Hooks:**
+  - Start work (1 call): `obpm start <KEY> [--session "<host>:<id>"]` *(sets first `active` status + `agentPhase: implementing` + links session)*
+  - Enter QA/review: `obpm phase <KEY> validating`
+  - Complete / land: `obpm complete <KEY> [--artifact <commit-or-link>] [--require-gate2]` *(rolls up ancestors & refreshes KPI/Mermaid views)*
+- **Update:** `obpm status <KEY> <status>`, `obpm comment <KEY> "..."`, `obpm link-session <KEY> "<host>:<id>"`, `obpm update <KEY> [--field k=v] [--parent P] [--area A] ...`
 - **Wiki Sync:** Update the target wiki area page(s) in concise prose, then run `obpm wiki-sync <ID> synced`
 - **Structure & Health:** `obpm sync` (after editing `Project.md`), `obpm doctor` (read-only audit), `obpm doctor --fix` (safe deterministic repairs: missing folders, shadow `role`/`stage` fields, rollups, KPI/Mermaid views)
 

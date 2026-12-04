@@ -1,7 +1,6 @@
 filters:
   and:
     - file.ext == "md"
-    - note.archived != true
     - note.role == "container" || note.role == "item" || note.role == "decision"
 formulas:
   card: file.asLink(if(note.key, note.key + " · " + note.title, note.title))
@@ -31,10 +30,12 @@ views:
   - type: table
     name: Waiting on Human
     filters:
-      or:
-        - note.role == "decision" && note.stage != "terminal"
-        - note.role == "container" && (note.stage == "unstarted" || note.stage == "review")
-        - note.role == "item" && note.requireGate2 == true && note.stage == "review"
+      and:
+        - note.archived != true
+        - or:
+            - note.role == "decision" && note.stage != "terminal"
+            - note.role == "container" && (note.stage == "unstarted" || note.stage == "review")
+            - note.role == "item" && note.requireGate2 == true && note.stage == "review"
     order:
       - formula.action
       - formula.card
@@ -47,7 +48,7 @@ views:
         direction: DESC
   - type: table
     name: Active Plans
-    filters: note.role == "container" && (note.stage == "ready" || note.stage == "active" || note.stage == "review")
+    filters: note.archived != true && note.role == "container" && (note.stage == "ready" || note.stage == "active" || note.stage == "review")
     order:
       - formula.card
       - type
@@ -60,7 +61,7 @@ views:
         direction: DESC
   - type: table
     name: Active Work
-    filters: note.role == "item" && (note.stage == "active" || note.stage == "review")
+    filters: note.archived != true && note.role == "item" && (note.stage == "active" || note.stage == "review")
     order:
       - formula.card
       - type
@@ -73,7 +74,7 @@ views:
         direction: DESC
   - type: table
     name: Wiki Sync Pending
-    filters: note.stage == "terminal" && note.wikiSync == "pending"
+    filters: note.archived != true && note.stage == "terminal" && note.wikiSync == "pending"
     order:
       - formula.card
       - type
@@ -84,7 +85,7 @@ views:
         direction: DESC
   - type: table
     name: Backlog & Ready
-    filters: note.role == "item" && (note.stage == "unstarted" || note.stage == "ready")
+    filters: note.archived != true && note.role == "item" && (note.stage == "unstarted" || note.stage == "ready")
     order:
       - formula.card
       - type
@@ -97,12 +98,24 @@ views:
         direction: DESC
   - type: table
     name: Decisions
-    filters: note.role == "decision"
+    filters: note.archived != true && note.role == "decision"
     order:
       - formula.card
       - status
       - areas
       - parent
+    sort:
+      - property: file.mtime
+        direction: DESC
+  - type: table
+    name: Archived
+    filters: note.archived == true
+    order:
+      - formula.card
+      - type
+      - status
+      - parent
+      - areas
     sort:
       - property: file.mtime
         direction: DESC

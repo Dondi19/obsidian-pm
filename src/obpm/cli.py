@@ -135,7 +135,11 @@ def build_parser() -> argparse.ArgumentParser:
         p_arch = sub.add_parser(arch_cmd, help=f"{arch_cmd.capitalize()} a note")
         p_arch.add_argument("key")
 
-    # complete (generic completion / landing hook)
+    # start & complete (generic agent lifecycle hooks)
+    p_start = sub.add_parser("start", help="Move an item to active stage, set agentPhase=implementing, and optionally link a session")
+    p_start.add_argument("key")
+    p_start.add_argument("--session", help="Agent session identifier (e.g. agy:123, codex:456)")
+
     p_comp = sub.add_parser("complete", help="Mark an item completed (or in-review for Gate 2) and roll up ancestors")
     p_comp.add_argument("key")
     p_comp.add_argument("--artifact", help="Result artifact reference (commit SHA, PR URL, document link, etc.)")
@@ -265,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
                 "wiki-sync": "wiki_sync",
             }[args.command]
             result = pm.update(args.key, **{kw: args.value})
+        elif args.command == "start":
+            result = pm.start(args.key, session=args.session)
         elif args.command == "complete":
             result = pm.complete(
                 args.key,
