@@ -371,4 +371,43 @@ def test_install_skills_creates_symlinks(tmp_path: Path, monkeypatch: pytest.Mon
         skill_md = root / "obsidian-pm" / "SKILL.md"
         assert skill_md.is_file(), f"Missing SKILL.md for {host}"
         assert "Mode 2: Setting Up a New Project Vault" in skill_md.read_text(encoding="utf-8")
+        assert "Mode 3: Vault Cleanup & Hygiene Routine" in skill_md.read_text(encoding="utf-8")
+
+
+def test_silent_self_heal_on_manual_obsidian_edit_and_stray_file_guard(tmp_path: Path) -> None:
+    vault = tmp_path / "selfheal"
+    init_vault(vault, name="Self Heal", prefix="SH", locale="en")
+    pm = VaultPM(vault)
+
+    plan = pm.new("plan", "Manual Click Test", status="ready")
+    t1 = pm.new("task", "Only task", parent=plan["id"], status="to-do")
+
+    # Simulate human manually editing status in Obsidian UI (without updating stage or parent progress!)
+    task_file = vault / t1["path"]
+    raw = task_file.read_text(encoding="utf-8")
+    assert "status: to-do" in raw
+    task_file.write_text(raw.replace("status: to-do", "status: done"), encoding="utf-8")
+
+    # Calling context() silently self-heals t1's stage AND rolls up parent plan to 100% / in-review!
+    ctx = pm.context()
+    assert pm.get(t1["key"])["stage"] == "terminal"
+    healed_plan = pm.get(plan["id"])
+    assert healed_plan["progress"] == 100
+    assert healed_plan["status"] == "in-review"
+    assert any(w["reason"] == "gate2" for w in ctx["waitingOnHuman"])
+
+    # Second context() call does 0 healing work when already clean
+    assert pm._self_heal_if_needed() == 0
+
+    # Stray root file + Untitled file + invalid status inside tracker/ are caught by doctor
+    (vault / "RandomRootNote.md").write_text("# Oops\n", encoding="utf-8")
+    (vault / "Inbox" / "Unbenannt 1.base").write_text("views: []\n", encoding="utf-8")
+    (vault / "tracker" / "broken.md").write_text("---\ntype: task\nstatus: non-existent\n---\n", encoding="utf-8")
+
+    doc = pm.doctor()
+    assert doc["healthy"] is False
+    assert "RandomRootNote.md" in doc["strayRootItems"]
+    assert "Inbox/Unbenannt 1.base" in doc["untitledFiles"]
+    assert len(doc["invalidNotes"]) == 1
+
 

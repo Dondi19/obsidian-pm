@@ -156,6 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Audit vault health (schema, links, rollups, views, inbox)")
     p_doc.add_argument("--fix", action="store_true", help="Run safe deterministic repairs (sync + rollup + views)")
 
+    sub.add_parser("audit", help="Alias for read-only 'obpm doctor' hygiene audit")
+
     return parser
 
 
@@ -284,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
             result = render_views(pm, dry_run=args.dry_run)
         elif args.command == "doctor":
             result = pm.doctor(fix=args.fix)
+        elif args.command == "audit":
+            result = pm.doctor(fix=False)
         else:
             parser.error(f"Unhandled command: {args.command}")
             return 2

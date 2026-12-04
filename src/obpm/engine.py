@@ -67,6 +67,68 @@ class VaultPM:
         except (OSError, ValueError):
             pass
 
+    def _self_heal_if_needed(self) -> int:
+        """Fast in-memory check that silently heals manual Obsidian UI edits (0 writes when clean)."""
+        if self.schema.legacy_mode:
+            return 0
+        notes = self.notes()
+        needs_shadow_fix = False
+        needs_rollup_check = False
+        active_by_path = {p: f for p, f, _, _ in notes if not f.get("archived")}
+
+        for path, fields, _, _ in notes:
+            spec = self.schema.type_for_note(fields)
+            if not spec:
+                continue
+            expected_stage = self.stage_of(fields)
+            if fields.get("role") != spec.role or fields.get("stage") != expected_stage:
+                needs_shadow_fix = True
+            if spec.wiki_sync and expected_stage == "terminal" and fields.get("wikiSync") is None:
+                needs_shadow_fix = True
+            if spec.role == "container" and spec.rollup and not fields.get("archived") and expected_stage != "terminal":
+                c_link = wiki_link(path)
+                children = [
+                    r
+                    for cp, r in active_by_path.items()
+                    if cp != path and self.role_of(r) in ("container", "item") and r.get("parent") == c_link
+                ]
+                if children:
+                    vals = [
+                        100
+                        if self.stage_of(r) == "terminal"
+                        else (int(r.get("progress") or 0) if self.role_of(r) == "container" else 0)
+                        for r in children
+                    ]
+                    if fields.get("progress") != round(sum(vals) / len(vals)):
+                        needs_rollup_check = True
+                    if all(self.stage_of(r) == "terminal" for r in children) and expected_stage != "review":
+                        needs_rollup_check = True
+
+        if not needs_shadow_fix and not needs_rollup_check:
+            return 0
+
+        healed = 0
+        if needs_shadow_fix:
+            with self.locked():
+                for path, fields, body, previous in self.notes():
+                    spec = self.schema.type_for_note(fields)
+                    if not spec:
+                        continue
+                    expected_stage = self.stage_of(fields)
+                    new_fields = dict(fields)
+                    new_fields["role"] = spec.role
+                    new_fields["stage"] = expected_stage
+                    if spec.wiki_sync and expected_stage == "terminal" and new_fields.get("wikiSync") not in ("synced", "not-needed"):
+                        new_fields["wikiSync"] = "pending"
+                    if new_fields != fields:
+                        write_note_atomic(self.vault, path, new_fields, body, previous=previous)
+                        healed += 1
+        if needs_rollup_check or healed > 0:
+            res = self.rollup_all()
+            healed += res["updatedContainers"]
+            self._refresh_views_safe()
+        return healed
+
     # ------------------------------------------------------------------
     # Reading & querying
     # ------------------------------------------------------------------
@@ -730,6 +792,7 @@ class VaultPM:
 
     def ready(self) -> list[dict[str, Any]]:
         """Return actionable items whose dependencies are terminal and parent passed Gate 1."""
+        self._self_heal_if_needed()
         notes = self.notes()
         result: list[dict[str, Any]] = []
         for path, row, _, _ in notes:
@@ -805,6 +868,7 @@ class VaultPM:
 
     def context(self) -> dict[str, Any]:
         """Single-call briefing for AI agents: schema + project rules + live status."""
+        self._self_heal_if_needed()
         notes = self.notes()
         active_notes = [(p, f) for p, f, _, _ in notes if not f.get("archived")]
         ready_items = self.ready()
@@ -878,22 +942,31 @@ class VaultPM:
             f"- Active containers: {s['activeContainers']} | Waiting on human: {s['waitingOnHuman']} "
             f"| Ready items: {s['readyItems']} | In progress: {s['activeItems']} | Wiki-sync pending: {s['wikiSyncPending']}"
         )
+        cap = 10
         if ctx["waitingOnHuman"]:
             lines.append("\n### Waiting on Human")
-            for w in ctx["waitingOnHuman"]:
+            for w in ctx["waitingOnHuman"][:cap]:
                 lines.append(f"- [{w['reason']}] `{w['key']}` — {w['title']} (`{w['status']}`)")
+            if len(ctx["waitingOnHuman"]) > cap:
+                lines.append(f"- … (+{len(ctx['waitingOnHuman']) - cap} more)")
         if ctx["readyItems"]:
             lines.append("\n### Ready Items")
-            for r in ctx["readyItems"][:15]:
+            for r in ctx["readyItems"][:cap]:
                 lines.append(f"- `{r.get('key', r['path'])}` — {r.get('title')} (`{r.get('priority')}`)")
+            if len(ctx["readyItems"]) > cap:
+                lines.append(f"- … (+{len(ctx['readyItems']) - cap} more)")
         if ctx["activeItems"]:
             lines.append("\n### Active Items")
-            for a in ctx["activeItems"][:15]:
+            for a in ctx["activeItems"][:cap]:
                 lines.append(f"- `{a.get('key', a['path'])}` — {a.get('title')} (`{a.get('status')}`)")
+            if len(ctx["activeItems"]) > cap:
+                lines.append(f"- … (+{len(ctx['activeItems']) - cap} more)")
         if ctx["wikiSyncPending"]:
             lines.append("\n### Wiki-Sync Pending")
-            for w in ctx["wikiSyncPending"]:
+            for w in ctx["wikiSyncPending"][:cap]:
                 lines.append(f"- `{w['path']}` — {w['title']} → {', '.join(w['areas']) or 'no areas'}")
+            if len(ctx["wikiSyncPending"]) > cap:
+                lines.append(f"- … (+{len(ctx['wikiSyncPending']) - cap} more)")
         return "\n".join(lines)
 
     def backfill_shadow_fields(self) -> int:
@@ -1028,6 +1101,66 @@ class VaultPM:
                     if not p.name.startswith(".")
                 )
 
+        # Structural entropy guards: stray root items, accidental Untitled/Unbenannt files, invalid managed notes
+        allowed_root_names = {
+            "Start.md",
+            self.schema.config_file.split("/")[0],
+            "AGENTS.md",
+            "CLAUDE.md",
+            "README.md",
+            "Attachments",
+            self.schema.paths.wiki.split("/")[0],
+            self.schema.paths.inbox.split("/")[0],
+            self.schema.paths.templates.split("/")[0],
+            self.schema.paths.boards.split("/")[0],
+            self.schema.paths.state_dir.split("/")[0],
+            *(folder.split("/")[0] for folder in self.schema.scan_folders()),
+        }
+        if self.schema.canvas:
+            canvas_name = self.schema.canvas.split("/")[0]
+            allowed_root_names.add(canvas_name)
+            if not canvas_name.endswith(".canvas"):
+                allowed_root_names.add(f"{canvas_name}.canvas")
+
+        stray_root_items = sorted(
+            item.name + ("/" if item.is_dir() else "")
+            for item in self.vault.iterdir()
+            if not item.name.startswith(".") and item.name not in allowed_root_names
+        )
+
+        untitled_re = re.compile(r"^(untitled|unbenannt)\b", re.I)
+        untitled_files = sorted(
+            p.relative_to(self.vault).as_posix()
+            for p in self.vault.rglob("*")
+            if p.is_file()
+            and not any(part.startswith(".") for part in p.relative_to(self.vault).parts)
+            and untitled_re.search(p.stem)
+        )
+
+        invalid_notes: list[dict[str, str]] = []
+        seen_managed: set[Path] = set()
+        for folder in self.schema.scan_folders():
+            base = self.vault / folder
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*.md")):
+                rel = p.relative_to(self.vault)
+                if rel in seen_managed or any(part.startswith(".") for part in rel.parts):
+                    continue
+                seen_managed.add(rel)
+                try:
+                    fm, _ = split_note(p.read_text(encoding="utf-8"))
+                except (ValueError, yaml.YAMLError) as exc:
+                    invalid_notes.append({"file": rel.as_posix(), "error": f"YAML error: {exc}"})
+                    continue
+                spec = self.schema.type_for_note(fm)
+                if spec is None:
+                    invalid_notes.append({"file": rel.as_posix(), "error": f"Unknown or missing type '{fm.get('type')}'"})
+                elif fm.get("status") not in spec.statuses:
+                    invalid_notes.append(
+                        {"file": rel.as_posix(), "error": f"Invalid status '{fm.get('status')}' for type '{spec.name}'"}
+                    )
+
         views_check = render_views(self, dry_run=True)
         wiki_pending = self.wiki_queue()
 
@@ -1038,6 +1171,9 @@ class VaultPM:
             and not broken_links
             and not missing_areas
             and not missing_parent
+            and not stray_root_items
+            and not untitled_files
+            and not invalid_notes
             and not views_check["changedFiles"]
         )
         return {
@@ -1051,6 +1187,9 @@ class VaultPM:
                 "brokenLinks": len(broken_links),
                 "missingAreas": len(missing_areas),
                 "missingParent": len(missing_parent),
+                "strayRootItems": len(stray_root_items),
+                "untitledFiles": len(untitled_files),
+                "invalidNotes": len(invalid_notes),
                 "inboxNotes": len(inbox_notes),
                 "viewsOutOfDate": len(views_check["changedFiles"]),
                 "wikiSyncPending": len(wiki_pending),
@@ -1065,6 +1204,9 @@ class VaultPM:
             "brokenLinks": broken_links,
             "missingAreas": missing_areas,
             "missingParent": missing_parent,
+            "strayRootItems": stray_root_items,
+            "untitledFiles": untitled_files,
+            "invalidNotes": invalid_notes,
             "inboxNotes": inbox_notes,
             "viewsOutOfDate": views_check["changedFiles"],
             "wikiSyncPending": wiki_pending,

@@ -71,3 +71,28 @@ Once the user gives the Go:
 4. Run `obpm sync` so all custom folders exist.
 5. Create any initial plans, decisions, or tasks via `obpm new`.
 6. Run `obpm doctor --fix` and verify `healthy: true`, then give the user a concise summary of the ready-to-open Obsidian vault.
+
+---
+
+## Mode 3: Vault Cleanup & Hygiene Routine (Read-Only First)
+
+Trigger this routine **only** when the user explicitly asks to audit, clean up, or check vault/wiki hygiene (never unprompted during normal feature/task work):
+
+1. **Read-Only Audit First:**
+   ```sh
+   obpm doctor
+   ```
+   Inspects broken wikilinks, `strayRootItems` (unexpected files/folders in the vault root), `untitledFiles` (`Untitled*` / `Unbenannt*`), `invalidNotes` (missing/unknown `type` or invalid `status`), rollup drift, outdated auto-views, `Inbox/` notes, `orphans`, stale `activeInProgress`, `wikiSyncPending`, and `archiveCandidates`.
+2. **Safe Deterministic Auto-Fix:**
+   ```sh
+   obpm doctor --fix
+   ```
+   Automatically creates missing schema folders, syncs `role`/`stage` shadow fields, recalculates all container `progress` rollups, and refreshes KPI/Mermaid auto-views — without deleting or rewriting any human prose.
+3. **Human-Gated Triage (Ask Before Mutating):**
+   Present a short, grouped list of items needing human judgment and **wait for explicit confirmation** before changing them:
+   - `strayRootItems` & `untitledFiles` → move into the proper folder (`wiki/`, `Inbox/`, `Attachments/`) or delete
+   - `invalidNotes` → repair frontmatter `type`/`status` via `obpm update`
+   - `inboxNotes` → convert into structured plans/tasks/decisions via `obpm new` or discard
+   - `wikiSyncPending` → update the linked `wiki/` area page(s) in concise prose, then mark `obpm wiki-sync <ID> synced`
+   - `archiveCandidates` & stale `activeInProgress` → archive completed items via `obpm archive <KEY>` or reset/close stale items
+
