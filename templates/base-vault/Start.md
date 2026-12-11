@@ -7,7 +7,7 @@ cssclasses:
 # {{project_name}} · Cockpit
 
 > [!abstract] Navigation
-> **[[Start|🏠 Cockpit]]** · [[Boards/Plans.base|🧩 Plans]] · [[Boards/Items.base|☑️ Items]] · [[wiki/Home|🧠 Project Brain]] · [[wiki/Project-Map|🗺️ Project Map]] · [[Project|⚙️ Project Setup]]
+> **[[Start|🏠 Cockpit]]** · [[Projects|🗺️ Projects & Goals]] · [[Boards/Plans.base|🧩 Plans]] · [[Boards/Items.base|☑️ Items]] · [[wiki/Home|🧠 Project Brain]] · [[wiki/Log|📜 Wiki Log]] · [[Project|⚙️ Project Setup]]
 
 <!-- OBPM:AUTO-KPI:START -->
 > [!kpi-row]
@@ -20,7 +20,7 @@ cssclasses:
 
 ![[Boards/Cockpit.base#Waiting on Human]]
 
-## 🧩 Active Plans
+## 🧩 Active Plans & Projects
 
 ![[Boards/Cockpit.base#Active Plans]]
 

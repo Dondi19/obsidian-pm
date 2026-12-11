@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
 from typing import Any
 
@@ -12,9 +13,24 @@ import yaml
 
 from . import __version__
 from .engine import VaultPM, parse_cli_value
+from .git_sensor import install_post_commit_hook, resolve_repo_path
 from .init_cmd import init_vault, install_skills, list_domains
 from .vault import discover_vault
-from .views import render_views, sync_vault
+from .views import compute_wiki_status, render_views, sync_vault
+from .wiki import (
+    ack_wiki_page,
+    apply_wiki_update,
+    build_wiki_context,
+    build_wiki_delta,
+    create_wiki_page,
+    format_post_commit_notice,
+    format_wiki_context_markdown,
+    format_wiki_delta_markdown,
+    get_wiki_page_layout,
+    handle_post_commit,
+    heal_wiki_pages,
+    lint_wiki,
+)
 
 
 def _parse_kv_pairs(pairs: list[str]) -> dict[str, Any]:
@@ -60,10 +76,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_skills.add_argument("--mode", choices=("symlink", "copy"), default="symlink")
     p_skills.add_argument("--force", action="store_true", help="Replace existing installed skill")
 
-    # schema & context
+    # schema, context & brief
     sub.add_parser("schema", help="Print the parsed Project.md schema for the current vault")
     p_ctx = sub.add_parser("context", help="Single-call briefing (schema, rules, live status) for AI agents")
     p_ctx.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    p_brief = sub.add_parser("brief", help="Task-scoped briefing: note + parent chain (Plan/Project/Goal) + ADRs + matching Wiki")
+    p_brief.add_argument("key", help="Target ticket, plan, project, or release key/ID/path")
+    p_brief.add_argument("--format", choices=("json", "markdown"), default="json")
 
     # list & get & ready & wiki-queue
     p_list = sub.add_parser("list", help="List vault notes with optional filters")
@@ -96,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--area", action="append", default=[], help="Wiki area link/name (repeatable)")
     p_new.add_argument("--depends-on", action="append", default=[], help="Dependency key/ID/path (repeatable)")
     p_new.add_argument("--wiki-sync", choices=("pending", "synced", "not-needed"))
+    p_new.add_argument("--supersedes", help="Existing decision key/ID/path superseded by this decision")
     p_new.add_argument("--require-gate2", action="store_true", help="Require human Gate 2 review on completion")
     p_new.add_argument("--field", action="append", default=[], help="Custom frontmatter field KEY=VALUE (repeatable)")
 
@@ -146,15 +167,89 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--require-gate2", action="store_true", help="Hold in review stage for human Gate 2")
     p_comp.add_argument("--comment", help="Optional completion note")
 
+    # supersede
+    p_sup = sub.add_parser("supersede", help="Bidirectionally mark an existing decision as superseded by a newer one")
+    p_sup.add_argument("old_key", help="Decision key/ID/path being superseded")
+    p_sup.add_argument("new_key", help="Replacement decision key/ID/path")
+
+    # wiki autopilot commands
+    p_wiki = sub.add_parser("wiki", help="Self-managing Project Brain (Wiki-Autopilot) commands")
+    wiki_sub = p_wiki.add_subparsers(dest="wiki_command", required=True)
+
+    p_wnew = wiki_sub.add_parser("new", help="Create a wiki page from Project.md wikiTypes and refresh wiki/Home.md")
+    p_wnew.add_argument("wiki_type", help="Configured wikiType (e.g. area, module, concept, runbook)")
+    p_wnew.add_argument("title", help="Single-line wiki page title")
+    p_wnew.add_argument("--summary", default="", help="Short card description for wiki/Home.md")
+    p_wnew.add_argument("--icon", help="Optional emoji icon override")
+    p_wnew.add_argument("--code-path", action="append", default=[], help="Linked code path/glob in repo (repeatable)")
+    p_wnew.add_argument("--parent-concept", action="append", default=[], help="Parent concept wiki page (repeatable)")
+    p_wnew.add_argument("--folder", help="Optional folder override relative to vault root")
+    p_wnew.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wctx = wiki_sub.add_parser("context", help="Bundle plan, tasks, ADRs, Inbox, current facts, and Git diff for wiki update")
+    p_wctx.add_argument("target", help="Completed plan key/ID/path OR wiki area name/path")
+    p_wctx.add_argument("--plan", help="Optional explicit plan key/ID/path when target is a wiki area")
+    p_wctx.add_argument("--format", choices=("json", "markdown"), default="json")
+    p_wctx.add_argument("--max-diff-lines", type=int, default=300)
+    p_wctx.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wapp = wiki_sub.add_parser("apply", help="Safely update WIKI-FACTS (or one section) with broken-link and shrink brakes")
+    p_wapp.add_argument("page", help="Wiki page name, path, or [[wikilink]]")
+    p_wapp_src = p_wapp.add_mutually_exclusive_group(required=True)
+    p_wapp_src.add_argument("--facts", help="Inline Markdown content for WIKI-FACTS (or section)")
+    p_wapp_src.add_argument("--facts-file", type=Path, help="Read WIKI-FACTS content from file")
+    p_wapp_src.add_argument("--facts-stdin", action="store_true", help="Read WIKI-FACTS content from stdin")
+    p_wapp.add_argument("--section", help="Target only a specific ## heading inside WIKI-FACTS")
+    p_wapp.add_argument("--from-plan", action="append", default=[], help="Completed plan/project/release key/ID/path to mark wikiSync=synced (repeatable)")
+    p_wapp.add_argument("--from-ticket", action="append", default=[], help="Completed ticket key/ID/path merged into this page (repeatable)")
+    p_wapp.add_argument("--archive-inbox", action="append", default=[], help="Inbox note path to move into Inbox/_archive/ (repeatable)")
+    p_wapp.add_argument("--summary", help="Optional updated card summary for wiki/Home.md")
+    p_wapp.add_argument("--reason", help="Optional short change note for central wiki/Log.md")
+    p_wapp.add_argument("--allow-shrink", action="store_true", help="Confirm intentional major content removal (>40%% shrink)")
+    p_wapp.add_argument("--allow-link-removal", action="store_true", help="Confirm intentional removal of existing [[Wikilinks]]")
+    p_wapp.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wdelta = wiki_sub.add_parser("delta", help="Karpathy Index-First overview: full 5-layer wiki index + all unprocessed deltas")
+    p_wdelta.add_argument("--format", choices=("json", "markdown"), default="json")
+    p_wdelta.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wack = wiki_sub.add_parser("ack", help="Acknowledge code drift, review flags, or trivial tickets/plans without rewriting WIKI-FACTS")
+    p_wack.add_argument("page", nargs="?", help="Optional wiki page name/path to stamp verifiedCommit=HEAD & clear needsReview")
+    p_wack.add_argument("--from-plan", action="append", default=[], help="Plan/project/release to mark synced/not-needed (repeatable)")
+    p_wack.add_argument("--from-ticket", action="append", default=[], help="Trivial ticket to mark wikiSync=not-needed/synced (repeatable)")
+    p_wack.add_argument("--reason", default="", help="Short audit note recorded in wiki/Log.md")
+    p_wack.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wlint = wiki_sub.add_parser("lint", help="Karpathy graph-hygiene audit (orphan pages, oversized split candidates, broken/stale links)")
+    p_wlint.add_argument("--max-lines", type=int, default=220, help="Line threshold for flagging oversized split candidates")
+    p_wlint.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wlay = wiki_sub.add_parser("layout", help="Inspect the active Baustein layout (OBPM:LAYOUT override or wikiType default) of a wiki page")
+    p_wlay.add_argument("page", help="Wiki page name, path, or [[wikilink]]")
+
+    p_wheal = wiki_sub.add_parser("heal", help="Gently add missing metadata and empty protected zones without touching prose")
+    p_wheal.add_argument("--dry-run", action="store_true")
+
+    p_wstat = wiki_sub.add_parser("status", help="Show live traffic-light status (green/yellow/red) for all wiki areas")
+    p_wstat.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
+    p_wcommit = wiki_sub.add_parser("on-commit", help="Post-commit trigger: detect code drift and refresh wiki views")
+    p_wcommit.add_argument("--repo", type=Path, help="Optional Git repo path override")
+    p_wcommit.add_argument("--quiet", action="store_true", help="Print concise notice only when drift is detected")
+
+    p_whook = wiki_sub.add_parser("install-hook", help="Install an idempotent Git post-commit hook in the linked repo")
+    p_whook.add_argument("--repo", type=Path, help="Optional Git repo path override")
+
     # sync, render-views, doctor
     p_sync = sub.add_parser("sync", help="Create missing schema folders, backfill shadow fields, rollup, and render views")
     p_sync.add_argument("--dry-run", action="store_true")
 
-    p_rv = sub.add_parser("render-views", help="Refresh OBPM:AUTO-KPI and OBPM:AUTO-MAP blocks")
+    p_rv = sub.add_parser("render-views", help="Refresh OBPM:AUTO-KPI, OBPM:AUTO-MAP, and OBPM:AUTO-WIKI-HOME blocks")
     p_rv.add_argument("--dry-run", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="Audit vault health (schema, links, rollups, views, inbox)")
+    p_doc = sub.add_parser("doctor", help="Audit vault health (schema, links, rollups, views, inbox, wiki drift)")
     p_doc.add_argument("--fix", action="store_true", help="Run safe deterministic repairs (sync + rollup + views)")
+    p_doc.add_argument("--repo", type=Path, help="Optional Git repo path override for code-drift check")
 
     sub.add_parser("audit", help="Alias for read-only 'obpm doctor' hygiene audit")
 
@@ -198,6 +293,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(pm.format_context_markdown())
                 return 0
             result = pm.context()
+        elif args.command == "brief":
+            if args.format == "markdown":
+                print(pm.format_brief_markdown(args.key))
+                return 0
+            result = pm.brief(args.key)
         elif args.command == "list":
             raw_filters = {k: str(v) for k, v in _parse_kv_pairs(args.field).items()} if args.field else None
             result = pm.list(
@@ -237,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 depends_on=args.depends_on,
                 areas=args.area,
                 wiki_sync=args.wiki_sync,
+                supersedes=args.supersedes,
                 extra_fields=extra or None,
             )
         elif args.command == "update":
@@ -280,12 +381,104 @@ def main(argv: list[str] | None = None) -> int:
                 require_gate2=args.require_gate2,
                 comment=args.comment,
             )
+        elif args.command == "supersede":
+            result = pm.supersede(args.old_key, args.new_key)
+        elif args.command == "wiki":
+            if args.wiki_command == "new":
+                parent_arg: str | list[str] | None = None
+                if args.parent_concept:
+                    parent_arg = args.parent_concept[0] if len(args.parent_concept) == 1 else args.parent_concept
+                result = create_wiki_page(
+                    pm,
+                    args.wiki_type,
+                    args.title,
+                    summary=args.summary,
+                    icon=args.icon,
+                    code_paths=args.code_path,
+                    parent_concept=parent_arg,
+                    folder=args.folder,
+                    repo=args.repo,
+                )
+            elif args.wiki_command == "context":
+                bundle = build_wiki_context(
+                    pm,
+                    args.target,
+                    plan=args.plan,
+                    repo=args.repo,
+                    max_diff_lines=args.max_diff_lines,
+                )
+                if args.format == "markdown":
+                    print(format_wiki_context_markdown(bundle))
+                    return 0
+                result = bundle
+            elif args.wiki_command == "apply":
+                if args.facts_file:
+                    facts_md = args.facts_file.read_text(encoding="utf-8")
+                elif args.facts_stdin:
+                    facts_md = sys.stdin.read()
+                else:
+                    facts_md = args.facts
+                result = apply_wiki_update(
+                    pm,
+                    args.page,
+                    facts_md,
+                    section=args.section,
+                    from_plan=args.from_plan,
+                    from_tickets=args.from_ticket,
+                    archive_inbox=args.archive_inbox,
+                    summary=args.summary,
+                    allow_shrink=args.allow_shrink,
+                    allow_link_removal=args.allow_link_removal,
+                    reason=args.reason,
+                    repo=args.repo,
+                )
+            elif args.wiki_command == "delta":
+                delta_bundle = build_wiki_delta(pm, repo=args.repo)
+                if args.format == "markdown":
+                    print(format_wiki_delta_markdown(delta_bundle))
+                    return 0
+                result = delta_bundle
+            elif args.wiki_command == "ack":
+                result = ack_wiki_page(
+                    pm,
+                    args.page,
+                    reason=args.reason,
+                    from_plan=args.from_plan,
+                    from_tickets=args.from_ticket,
+                    repo=args.repo,
+                )
+            elif args.wiki_command == "lint":
+                result = lint_wiki(pm, max_lines=args.max_lines, repo=args.repo)
+            elif args.wiki_command == "layout":
+                result = get_wiki_page_layout(pm, args.page)
+            elif args.wiki_command == "heal":
+                result = heal_wiki_pages(pm, dry_run=args.dry_run)
+            elif args.wiki_command == "status":
+                result = compute_wiki_status(pm, repo=args.repo)
+            elif args.wiki_command == "on-commit":
+                result = handle_post_commit(pm, repo=args.repo)
+                if args.quiet:
+                    notice = format_post_commit_notice(result, pm.vault)
+                    if notice:
+                        print(notice)
+                    return 0
+            elif args.wiki_command == "install-hook":
+                repo_path = resolve_repo_path(pm.vault, pm.schema.repo, args.repo)
+                if repo_path is None:
+                    raise ValueError(
+                        "No linked Git repository found. Set 'repo' in Project.md/Tools/project.json or pass --repo <path>."
+                    )
+                obpm_bin = shutil.which("obpm") or sys.argv[0]
+                result = install_post_commit_hook(repo_path, pm.vault, obpm_bin=obpm_bin)
+            else:
+                parser.error(f"Unhandled wiki command: {args.wiki_command}")
+                return 2
         elif args.command == "sync":
             result = sync_vault(pm, dry_run=args.dry_run)
         elif args.command == "render-views":
             result = render_views(pm, dry_run=args.dry_run)
         elif args.command == "doctor":
-            result = pm.doctor(fix=args.fix)
+            result = pm.doctor(fix=args.fix, repo=args.repo)
         elif args.command == "audit":
             result = pm.doctor(fix=False)
         else:

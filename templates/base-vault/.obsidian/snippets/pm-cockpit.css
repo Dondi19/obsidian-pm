@@ -136,6 +136,12 @@
   border: 1px solid var(--background-modifier-border);
   background: var(--background-secondary);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.pm-wiki .callout[data-callout="wiki-grid"] .callout:hover {
+  border-color: rgba(99, 102, 241, 0.5);
+  transform: translateY(-1px);
 }
 
 .pm-cockpit .callout[data-callout="kpi-row"] .callout-title,
@@ -218,6 +224,7 @@
 }
 
 /* 8. Mermaid diagrams frame */
+.pm-wide .mermaid,
 .pm-wiki .mermaid {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -227,7 +234,31 @@
   margin: 12px 0 18px 0;
 }
 
-/* 7. Subtle de-emphasis of raw storage folders in File Explorer */
+/* 9. Clean Wiki Tables */
+.pm-wiki table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  overflow: hidden;
+  margin: 12px 0 18px 0;
+}
+
+.pm-wiki table th {
+  background: var(--background-secondary);
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 10px 12px;
+}
+
+.pm-wiki table td {
+  padding: 10px 12px;
+  vertical-align: top;
+}
+
+/* 10. Subtle de-emphasis of raw storage folders in File Explorer */
 .nav-folder-title[data-path="tracker"],
 .nav-folder-title[data-path="Templates"],
 .nav-folder-title[data-path="Boards"] {

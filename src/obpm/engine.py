@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -55,9 +56,23 @@ class VaultPM:
     def __init__(self, vault_root: str | Path):
         self.vault = Path(vault_root).expanduser().resolve()
         self.schema: ProjectSchema = load_schema(self.vault)
+        self._lock_depth = 0
 
+    @contextmanager
     def locked(self):
-        return vault_lock(self.vault, self.schema.paths.state_dir)
+        if self._lock_depth > 0:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        with vault_lock(self.vault, self.schema.paths.state_dir):
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
 
     def _refresh_views_safe(self) -> None:
         from .views import render_views
@@ -69,7 +84,7 @@ class VaultPM:
 
     def _self_heal_if_needed(self) -> int:
         """Fast in-memory check that silently heals manual Obsidian UI edits (0 writes when clean)."""
-        if self.schema.legacy_mode:
+        if self.schema.legacy_mode or self._lock_depth > 0:
             return 0
         notes = self.notes()
         needs_shadow_fix = False
@@ -86,12 +101,8 @@ class VaultPM:
             if spec.wiki_sync and expected_stage == "terminal" and fields.get("wikiSync") is None:
                 needs_shadow_fix = True
             if spec.role == "container" and spec.rollup and not fields.get("archived") and expected_stage != "terminal":
-                c_link = wiki_link(path)
-                children = [
-                    r
-                    for cp, r in active_by_path.items()
-                    if cp != path and self.role_of(r) in ("container", "item") and r.get("parent") == c_link
-                ]
+                active_pairs = list(active_by_path.items())
+                children = self._direct_rollup_children(path, fields, spec, active_pairs)
                 if children:
                     vals = [
                         100
@@ -156,16 +167,52 @@ class VaultPM:
         collected.sort(key=lambda item: item[0].as_posix())
         return collected
 
+    def _infer_wiki_type(self, rel_str: str, fm: dict[str, Any]) -> str | None:
+        """Determine the configured wikiType for a file under wiki/, or None if excluded by strict discovery."""
+        raw_wt = str(fm.get("wikiType") or "").strip()
+        if raw_wt in self.schema.wiki_types:
+            return raw_wt
+        if raw_wt == "concept" and "architecture" in self.schema.wiki_types:
+            return "architecture"
+
+        for wname, wspec in self.schema.wiki_types.items():
+            if wspec.singleton_file and wspec.singleton_file.strip("/").casefold() == rel_str.casefold():
+                return wname
+
+        wiki_root = self.schema.paths.wiki.strip("/")
+        for wname, wspec in sorted(
+            self.schema.wiki_types.items(),
+            key=lambda kv: len(kv[1].folder.strip("/")),
+            reverse=True,
+        ):
+            if wspec.singleton_file:
+                continue
+            folder = wspec.folder.strip("/")
+            if folder != wiki_root and rel_str.startswith(f"{folder}/"):
+                return wname
+
+        if self.schema.strict_wiki_discovery():
+            return None
+        if "area" in self.schema.wiki_types:
+            return "area"
+        return next(iter(self.schema.wiki_types.keys()), "area")
+
+    def _excluded_wiki_files(self) -> set[str]:
+        return {
+            self.schema.paths.home_file.strip("/"),
+            self.schema.paths.map_file.strip("/"),
+            self.schema.paths.log_file.strip("/"),
+        }
+
     def wiki_areas(self) -> list[dict[str, Any]]:
-        """Discover durable wiki area pages (excluding decisions, home, and map pages)."""
+        """Discover durable wiki pages across configured wikiTypes (excluding decisions, home, map, and log)."""
+        from .wiki import FACTS_START
+
         wiki_dir = self.vault / self.schema.paths.wiki
         if not wiki_dir.is_dir():
             return []
         excluded_folders = self.schema.decision_folders()
-        excluded_files = {
-            self.schema.paths.home_file.strip("/"),
-            self.schema.paths.map_file.strip("/"),
-        }
+        excluded_files = self._excluded_wiki_files()
         areas: list[dict[str, Any]] = []
         for path in sorted(wiki_dir.rglob("*.md")):
             rel = path.relative_to(self.vault)
@@ -178,35 +225,76 @@ class VaultPM:
                 continue
             raw = path.read_text(encoding="utf-8")
             try:
-                fm, _ = split_note(raw)
+                fm, body = split_note(raw)
             except (ValueError, yaml.YAMLError):
-                fm = {}
+                fm, body = {}, raw
             if fm.get("type") in self.schema.types and fm.get("type") != "area":
                 continue
+            inferred_wt = self._infer_wiki_type(rel_str, fm)
+            if inferred_wt is None:
+                continue
+            wspec = self.schema.wiki_types.get(inferred_wt)
+            code_paths = [str(cp) for cp in (fm.get("codePaths") or []) if str(cp).strip()]
             areas.append(
                 {
                     "path": rel_str,
                     "link": wiki_link(rel),
                     "name": str(fm.get("title") or path.stem),
-                    "icon": str(fm.get("icon") or "📄"),
+                    "icon": str(fm.get("icon") or (wspec.icon if wspec else "📄")),
+                    "wikiType": inferred_wt,
+                    "level": wspec.level if wspec else 3,
+                    "graphRole": wspec.graph_role if wspec else "leaf",
+                    "summary": str(fm.get("summary") or ""),
+                    "codePaths": code_paths,
+                    "verifiedCommit": str(fm["verifiedCommit"]) if fm.get("verifiedCommit") else None,
+                    "parentConcept": fm.get("parentConcept"),
+                    "needsReview": bool(fm.get("needsReview", False)),
+                    "reviewReason": fm.get("reviewReason"),
+                    "lastSynced": fm.get("lastSynced"),
+                    "hasZones": (FACTS_START in body),
+                    "lineCount": len(raw.splitlines()),
                 }
             )
         return areas
 
     def resolve_area(self, area_ref: str) -> str:
-        """Resolve an area reference (title, stem, path, or wikilink) to a canonical [[wiki/...]] link."""
+        """Resolve an area/wiki reference (title, stem, path, singleton wikiType, or wikilink) to [[wiki/...]]."""
         raw = strip_link(area_ref)
+        raw_cf = raw.casefold()
         wiki_dir = self.vault / self.schema.paths.wiki
+        wiki_prefix = self.schema.paths.wiki.strip("/")
         excluded_folders = self.schema.decision_folders()
+        excluded_files = self._excluded_wiki_files()
         candidates: list[Path] = []
         if wiki_dir.is_dir():
             for path in sorted(wiki_dir.rglob("*.md")):
                 rel = path.relative_to(self.vault)
                 rel_str = rel.as_posix()
+                if any(part.startswith(".") for part in rel.parts):
+                    continue
+                if rel_str in excluded_files:
+                    continue
                 if any(rel_str == f or rel_str.startswith(f"{f}/") for f in excluded_folders):
                     continue
+                try:
+                    fm, _ = split_note(path.read_text(encoding="utf-8"))
+                except (ValueError, yaml.YAMLError):
+                    fm = {}
+                inferred_wt = self._infer_wiki_type(rel_str, fm)
+                if inferred_wt is None:
+                    continue
+                wspec = self.schema.wiki_types.get(inferred_wt)
                 rel_no_ext = rel.with_suffix("").as_posix()
-                if raw.casefold() in {rel_no_ext.casefold(), path.stem.casefold()}:
+                under_wiki = rel_no_ext[len(wiki_prefix) + 1 :] if rel_no_ext.startswith(f"{wiki_prefix}/") else rel_no_ext
+                title_cf = str(fm.get("title") or "").strip().casefold()
+                match_keys = {rel_no_ext.casefold(), under_wiki.casefold(), path.stem.casefold(), title_cf}
+                if wspec and wspec.singleton_file:
+                    match_keys.add(wspec.name.casefold())
+                    if wspec.name == "product":
+                        match_keys.update({"product", "produkt"})
+                    elif wspec.name == "feature":
+                        match_keys.update({"feature", "features"})
+                if raw_cf in match_keys:
                     candidates.append(rel)
         if len(candidates) != 1:
             detail = "Ambiguous wiki area" if candidates else "Unknown wiki area"
@@ -373,6 +461,7 @@ class VaultPM:
         depends_on: list[str] | tuple[str, ...] = (),
         areas: list[str] | tuple[str, ...] = (),
         wiki_sync: str | None = None,
+        supersedes: str | None = None,
         extra_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec: TypeSpec = self.schema.get_type(kind)
@@ -381,8 +470,10 @@ class VaultPM:
             raise ValueError("Title must be a non-empty single line")
         chosen_status = status or spec.default_status
         stage = spec.stage_for(chosen_status)
-        if stage == "terminal":
+        if stage == "terminal" and not (spec.role == "decision" and chosen_status == "accepted"):
             raise ValueError(f"Cannot create a new '{kind}' directly in terminal status '{chosen_status}'")
+        if supersedes and spec.role != "decision":
+            raise ValueError("--supersedes is only supported for decision notes")
         if priority not in self.schema.priorities:
             raise ValueError(f"Invalid priority '{priority}'. Allowed: {', '.join(self.schema.priorities)}")
         if wiki_sync is not None and wiki_sync not in self.schema.wiki_sync_states:
@@ -402,6 +493,14 @@ class VaultPM:
                 "created": stamp,
                 "updated": stamp,
             }
+
+            superseded_old: tuple[Path, dict[str, Any], str, str] | None = None
+            if supersedes:
+                old_path, old_fields, old_body, old_prev = self.find(supersedes, notes)
+                if self.role_of(old_fields) != "decision":
+                    raise ValueError(f"Superseded note '{supersedes}' must be a decision type")
+                fields["supersedes"] = wiki_link(old_path)
+                superseded_old = (old_path, old_fields, old_body, old_prev)
 
             if parent:
                 parent_path, parent_fields, _, _ = self.find(parent, notes)
@@ -477,12 +576,104 @@ class VaultPM:
                     note_body = f"\n# {title}\n{embed}"
 
             write_note_atomic(self.vault, rel_path, fields, note_body)
+            if superseded_old is not None:
+                old_path, old_fields, old_body, old_prev = superseded_old
+                old_spec = self.schema.type_for_note(old_fields)
+                sup_status = "superseded"
+                if old_spec and "superseded" not in old_spec.statuses:
+                    sup_status = old_spec.first_status_for_stage("terminal") or str(old_fields.get("status") or "superseded")
+                updated_old = dict(old_fields)
+                updated_old["role"] = old_spec.role if old_spec else "decision"
+                updated_old["status"] = sup_status
+                updated_old["stage"] = old_spec.stage_for(sup_status) if old_spec else "terminal"
+                updated_old["supersededBy"] = wiki_link(rel_path)
+                updated_old["supersededAt"] = stamp
+                updated_old["updated"] = stamp
+                write_note_atomic(self.vault, old_path, updated_old, old_body, previous=old_prev)
+            if spec.role == "decision" and not self.schema.legacy_mode:
+                from .wiki import append_wiki_log
+
+                if superseded_old is not None:
+                    append_wiki_log(
+                        self,
+                        action="adr-supersede",
+                        wiki_type="decision",
+                        target_link=wiki_link(rel_path),
+                        source_label=f"replaces {wiki_link(superseded_old[0])}",
+                        reason=title,
+                        stamp=stamp,
+                    )
+                elif chosen_status == "accepted":
+                    append_wiki_log(
+                        self,
+                        action="adr-accepted",
+                        wiki_type="decision",
+                        target_link=wiki_link(rel_path),
+                        reason=title,
+                        stamp=stamp,
+                    )
             if next_seq is not None:
                 self._save_sequence_number(next_seq)
-            if parent:
+            if parent or fields.get("project") or fields.get("release"):
                 self._rollup_ancestors(fields)
             self._refresh_views_safe()
             return self.record(rel_path, fields, note_body)
+
+    def supersede(self, old_key: str, new_key: str) -> dict[str, Any]:
+        """Bidirectionally link an existing decision (`new_key`) as superseding `old_key`."""
+        with self.locked():
+            notes = self.notes()
+            old_path, old_fields, old_body, old_prev = self.find(old_key, notes)
+            new_path, new_fields, new_body, new_prev = self.find(new_key, notes)
+            if self.role_of(old_fields) != "decision":
+                raise ValueError(f"Old note '{old_key}' must be a decision type")
+            if self.role_of(new_fields) != "decision":
+                raise ValueError(f"New note '{new_key}' must be a decision type")
+            if old_path == new_path:
+                raise ValueError("A decision cannot supersede itself")
+
+            stamp = utc_now()
+            old_spec = self.schema.type_for_note(old_fields)
+            new_spec = self.schema.type_for_note(new_fields)
+
+            sup_status = "superseded"
+            if old_spec and "superseded" not in old_spec.statuses:
+                sup_status = old_spec.first_status_for_stage("terminal") or str(old_fields.get("status") or "superseded")
+
+            updated_old = dict(old_fields)
+            updated_old["role"] = old_spec.role if old_spec else "decision"
+            updated_old["status"] = sup_status
+            updated_old["stage"] = old_spec.stage_for(sup_status) if old_spec else "terminal"
+            updated_old["supersededBy"] = wiki_link(new_path)
+            updated_old["supersededAt"] = stamp
+            updated_old["updated"] = stamp
+
+            updated_new = dict(new_fields)
+            updated_new["role"] = new_spec.role if new_spec else "decision"
+            updated_new["stage"] = self.stage_of(updated_new)
+            updated_new["supersedes"] = wiki_link(old_path)
+            updated_new["updated"] = stamp
+
+            write_note_atomic(self.vault, old_path, updated_old, old_body, previous=old_prev)
+            write_note_atomic(self.vault, new_path, updated_new, new_body, previous=new_prev)
+            if not self.schema.legacy_mode:
+                from .wiki import append_wiki_log
+
+                append_wiki_log(
+                    self,
+                    action="adr-supersede",
+                    wiki_type="decision",
+                    target_link=wiki_link(new_path),
+                    source_label=f"replaces {wiki_link(old_path)}",
+                    reason=str(updated_new.get("title") or new_path.stem),
+                    stamp=stamp,
+                )
+
+        self._refresh_views_safe()
+        return {
+            "old": self.record(old_path, updated_old),
+            "new": self.record(new_path, updated_new),
+        }
 
     def update(
         self,
@@ -593,11 +784,18 @@ class VaultPM:
             if fields != original or body != split_note(previous)[1]:
                 fields["updated"] = utc_now()
                 write_note_atomic(self.vault, path, fields, body, previous=previous)
-                if status is not None or parent is not None or archived is not None:
+                relation_changed = (
+                    status is not None
+                    or parent is not None
+                    or archived is not None
+                    or (extra_fields and ("project" in extra_fields or "release" in extra_fields))
+                    or (unset_fields and ("project" in unset_fields or "release" in unset_fields))
+                )
+                if relation_changed:
                     self._rollup_ancestors(fields)
                     if old_parent and old_parent != fields.get("parent"):
                         self._rollup_ancestors({"parent": old_parent})
-                if any(x is not None for x in (status, parent, archived, areas, wiki_sync)):
+                if relation_changed or areas is not None or wiki_sync is not None:
                     self._refresh_views_safe()
 
             return self.record(path, fields, body)
@@ -668,6 +866,40 @@ class VaultPM:
     # Generic cascading rollup
     # ------------------------------------------------------------------
 
+    def _direct_rollup_children(
+        self,
+        c_path: Path,
+        c_fields: dict[str, Any],
+        spec: TypeSpec,
+        active_pairs: list[tuple[Path, dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Return direct child containers/items contributing to `c_path`'s progress rollup."""
+        c_link = wiki_link(c_path)
+        c_plan_id = c_fields.get("planId")
+        children: list[dict[str, Any]] = []
+        for p, row in active_pairs:
+            if p == c_path or row.get("archived") or self.role_of(row) not in ("container", "item"):
+                continue
+            if row.get("parent") == c_link or (c_plan_id and row.get("parentPlanId") == c_plan_id):
+                children.append(row)
+                continue
+            if (
+                spec.name == "project"
+                and row.get("project") == c_link
+                and self.role_of(row) == "container"
+                and not row.get("parent")
+            ):
+                children.append(row)
+                continue
+            if (
+                spec.name == "release"
+                and row.get("release") == c_link
+                and self.role_of(row) == "container"
+                and (row.get("type") == "project" or (not row.get("project") and not row.get("parent")))
+            ):
+                children.append(row)
+        return children
+
     def _rollup_container(self, container_ref: str) -> dict[str, Any] | None:
         notes = self.notes()
         try:
@@ -680,21 +912,8 @@ class VaultPM:
         if c_fields.get("archived") or self.stage_of(c_fields) == "terminal":
             return None
 
-        c_link = wiki_link(c_path)
-        c_plan_id = c_fields.get("planId")
-
-        children = [
-            row
-            for p, row, _, _ in notes
-            if p != c_path
-            and not row.get("archived")
-            and self.role_of(row) in ("container", "item")
-            and (
-                row.get("parent") == c_link
-                or (c_plan_id and row.get("parentPlanId") == c_plan_id)
-                or (spec.name == "project" and row.get("project") == c_link and self.role_of(row) == "container")
-            )
-        ]
+        active_pairs = [(p, row) for p, row, _, _ in notes if not row.get("archived")]
+        children = self._direct_rollup_children(c_path, c_fields, spec, active_pairs)
         if not children:
             return None
 
@@ -733,7 +952,9 @@ class VaultPM:
                 if spec.wiki_sync and c_fields["stage"] == "terminal":
                     if c_fields.get("wikiSync") not in ("synced", "not-needed"):
                         c_fields["wikiSync"] = "pending"
-        elif current_stage == "ready" and (finished > 0 or active > 0 or new_progress > 0):
+        elif (current_stage == "ready" or (current_stage == "unstarted" and not spec.gate1)) and (
+            finished > 0 or active > 0 or new_progress > 0
+        ):
             active_status = spec.first_status_for_stage("active")
             if active_status:
                 c_fields["status"] = active_status
@@ -748,23 +969,28 @@ class VaultPM:
 
     def _rollup_ancestors(self, fields: dict[str, Any]) -> None:
         visited: set[str] = set()
-        current = fields
-        for _ in range(6):
-            parent_ref = current.get("parent") or current.get("parentPlanId")
-            project_ref = current.get("project")
-            if parent_ref and str(parent_ref) not in visited:
-                visited.add(str(parent_ref))
-                updated = self._rollup_container(str(parent_ref))
-                if updated is not None:
-                    current = updated
-                    continue
-            if project_ref and str(project_ref) not in visited:
-                visited.add(str(project_ref))
-                updated = self._rollup_container(str(project_ref))
-                if updated is not None:
-                    current = updated
-                    continue
-            break
+        current: dict[str, Any] | None = fields
+        for _ in range(8):
+            if not current:
+                break
+            # Always walk the most immediate parent link first so multi-level trees converge strictly bottom-up
+            nxt_ref = (
+                current.get("parent")
+                or current.get("parentPlanId")
+                or current.get("project")
+                or current.get("release")
+            )
+            if not nxt_ref or str(nxt_ref) in visited:
+                break
+            ref_str = str(nxt_ref)
+            visited.add(ref_str)
+            updated = self._rollup_container(ref_str)
+            if updated is None:
+                try:
+                    _, updated, _, _ = self.find(ref_str)
+                except ValueError:
+                    updated = None
+            current = updated
 
     def rollup_all(self) -> dict[str, int]:
         """Recompute progress/stage bottom-up for all rollup-enabled containers."""
@@ -866,6 +1092,91 @@ class VaultPM:
                 )
         return waiting
 
+    def _wiki_health_findings(
+        self,
+        notes: list[tuple[Path, dict[str, Any], str, str]] | None = None,
+        *,
+        repo: str | Path | None = None,
+    ) -> dict[str, Any]:
+        from .git_sensor import detect_code_drift, resolve_repo_path
+        from .wiki import extract_wikilink_targets
+
+        all_notes = self.notes() if notes is None else notes
+        areas = self.wiki_areas()
+        repo_path = resolve_repo_path(self.vault, self.schema.repo, repo)
+
+        decisions_by_target: dict[str, dict[str, Any]] = {}
+        for p, f, _, _ in all_notes:
+            if f.get("archived") or self.role_of(f) != "decision":
+                continue
+            info = {
+                "link": wiki_link(p),
+                "title": str(f.get("title") or p.stem),
+                "status": f.get("status"),
+                "supersededBy": f.get("supersededBy"),
+                "supersededAt": f.get("supersededAt"),
+            }
+            decisions_by_target[p.with_suffix("").as_posix().casefold()] = info
+            decisions_by_target[p.as_posix().casefold()] = info
+
+        code_drift: list[dict[str, Any]] = []
+        superseded_refs: list[dict[str, Any]] = []
+        needs_review: list[dict[str, Any]] = []
+        missing_zones: list[dict[str, Any]] = []
+
+        for area in areas:
+            if not area.get("hasZones"):
+                missing_zones.append({"path": area["path"], "link": area["link"], "name": area["name"]})
+            if area.get("needsReview"):
+                needs_review.append(
+                    {
+                        "path": area["path"],
+                        "link": area["link"],
+                        "name": area["name"],
+                        "reviewReason": area.get("reviewReason"),
+                    }
+                )
+            wspec = self.schema.wiki_types.get(area.get("wikiType") or "")
+            git_drift_enabled = (wspec is None) or ("git-drift" in wspec.triggers)
+            if repo_path and area.get("codePaths") and git_drift_enabled:
+                drift = detect_code_drift(repo_path, area.get("verifiedCommit"), area["codePaths"])
+                if drift["hasDrift"]:
+                    code_drift.append(
+                        {
+                            "path": area["path"],
+                            "link": area["link"],
+                            "name": area["name"],
+                            **drift,
+                        }
+                    )
+
+            page_path = self.vault / area["path"]
+            if page_path.is_file():
+                text = page_path.read_text(encoding="utf-8")
+                seen_dec: set[str] = set()
+                for target in extract_wikilink_targets(text):
+                    dec = decisions_by_target.get(target.casefold())
+                    if dec and (dec.get("status") == "superseded" or dec.get("supersededBy")):
+                        if dec["link"] not in seen_dec:
+                            seen_dec.add(dec["link"])
+                            superseded_refs.append(
+                                {
+                                    "file": area["path"],
+                                    "decision": dec["link"],
+                                    "decisionTitle": dec["title"],
+                                    "supersededBy": dec.get("supersededBy"),
+                                    "supersededAt": dec.get("supersededAt"),
+                                }
+                            )
+
+        return {
+            "repo": repo_path.as_posix() if repo_path else None,
+            "wikiCodeDrift": code_drift,
+            "wikiSupersededDecisions": superseded_refs,
+            "wikiNeedsReview": needs_review,
+            "wikiMissingZones": missing_zones,
+        }
+
     def context(self) -> dict[str, Any]:
         """Single-call briefing for AI agents: schema + project rules + live status."""
         self._self_heal_if_needed()
@@ -882,6 +1193,7 @@ class VaultPM:
             for p, f in active_notes
             if self.role_of(f) == "container" and self.stage_of(f) in ("ready", "active", "review")
         ]
+        wiki_health = self._wiki_health_findings(notes)
         return {
             "vault": self.vault.as_posix(),
             "project": {
@@ -889,6 +1201,7 @@ class VaultPM:
                 "prefix": self.schema.prefix,
                 "locale": self.schema.locale,
                 "domain": self.schema.domain,
+                "repo": self.schema.repo,
                 "configFile": self.schema.config_file,
             },
             "schema": self.schema.to_dict(),
@@ -901,12 +1214,18 @@ class VaultPM:
                 "readyItems": len(ready_items),
                 "activeItems": len(active_items),
                 "wikiSyncPending": len(self.wiki_queue()),
+                "wikiCodeDrift": len(wiki_health["wikiCodeDrift"]),
+                "wikiSupersededDecisions": len(wiki_health["wikiSupersededDecisions"]),
+                "wikiNeedsReview": len(wiki_health["wikiNeedsReview"]),
             },
             "waitingOnHuman": self.waiting_on_human(notes),
             "activeContainers": active_containers,
             "readyItems": ready_items,
             "activeItems": active_items,
             "wikiSyncPending": self.wiki_queue(),
+            "wikiCodeDrift": wiki_health["wikiCodeDrift"],
+            "wikiSupersededDecisions": wiki_health["wikiSupersededDecisions"],
+            "wikiNeedsReview": wiki_health["wikiNeedsReview"],
         }
 
     def format_context_markdown(self) -> str:
@@ -926,9 +1245,10 @@ class VaultPM:
 
         if ctx["wikiAreas"]:
             lines.append("")
-            lines.append("## Wiki Areas")
-            for a in ctx["wikiAreas"]:
-                lines.append(f"- {a['icon']} {a['link']}")
+            lines.append("## Wiki Index")
+            for a in sorted(ctx["wikiAreas"], key=lambda x: (-int(x.get("level", 3)), x["name"])):
+                sum_part = f" — {a['summary']}" if a.get("summary") else ""
+                lines.append(f"- {a['icon']} {a['link']} (`{a.get('wikiType', 'area')}`){sum_part}")
 
         if ctx["rulesMarkdown"]:
             lines.append("")
@@ -967,7 +1287,192 @@ class VaultPM:
                 lines.append(f"- `{w['path']}` — {w['title']} → {', '.join(w['areas']) or 'no areas'}")
             if len(ctx["wikiSyncPending"]) > cap:
                 lines.append(f"- … (+{len(ctx['wikiSyncPending']) - cap} more)")
+        if ctx["wikiCodeDrift"]:
+            lines.append("\n### Wiki Code Drift")
+            for d in ctx["wikiCodeDrift"][:cap]:
+                lines.append(f"- {d['link']} — {d['commitCount']} new commit(s) since `{d.get('baseCommit') or 'none'}`")
+        if ctx["wikiSupersededDecisions"]:
+            lines.append("\n### Wiki References to Superseded ADRs")
+            for s_ref in ctx["wikiSupersededDecisions"][:cap]:
+                lines.append(
+                    f"- `{s_ref['file']}` links {s_ref['decision']} -> replace with {s_ref.get('supersededBy') or 'successor'}"
+                )
+        if ctx["wikiNeedsReview"]:
+            lines.append("\n### Wiki Concept Pages Needing Review")
+            for nr in ctx["wikiNeedsReview"][:cap]:
+                lines.append(f"- {nr['link']} — {nr.get('reviewReason') or 'child updated'}")
         return "\n".join(lines)
+
+    def brief(self, key: str) -> dict[str, Any]:
+        """Task-scoped read-back briefing: target note + ancestor chain (Plan/Project/Goal) + ADRs + matching Wiki."""
+        from .wiki import parse_wiki_zones
+
+        self._self_heal_if_needed()
+        notes = self.notes()
+        t_path, t_fields, t_body, _ = self.find(key, notes)
+        t_spec = self.schema.type_for_note(t_fields)
+        t_type = t_spec.name if t_spec else str(t_fields.get("type") or "item")
+        t_role = self.role_of(t_fields)
+
+        ancestors: list[dict[str, Any]] = []
+        seen_paths: set[Path] = {t_path}
+        effective_areas: list[str] = list(t_fields.get("areas") or [])
+        queue: list[str] = []
+        for rel_field in ("parent", "parentPlanId", "project", "release"):
+            val = t_fields.get(rel_field)
+            if val:
+                queue.append(str(val))
+
+        while queue and len(ancestors) < 8:
+            ref = queue.pop(0)
+            try:
+                a_path, a_fields, a_body, _ = self.find(ref, notes)
+            except ValueError:
+                continue
+            if a_path in seen_paths:
+                continue
+            seen_paths.add(a_path)
+            a_spec = self.schema.type_for_note(a_fields)
+            for ar in a_fields.get("areas") or []:
+                if ar not in effective_areas:
+                    effective_areas.append(ar)
+            ancestors.append(
+                {
+                    "id": a_fields.get("key") or a_fields.get("id") or a_path.stem,
+                    "path": a_path.as_posix(),
+                    "link": wiki_link(a_path),
+                    "type": a_spec.name if a_spec else a_fields.get("type"),
+                    "title": a_fields.get("title") or a_path.stem,
+                    "status": a_fields.get("status"),
+                    "stage": self.stage_of(a_fields),
+                    "progress": a_fields.get("progress"),
+                    "body": a_body.strip(),
+                }
+            )
+            for rel_field in ("parent", "parentPlanId", "project", "release"):
+                nxt = a_fields.get(rel_field)
+                if nxt:
+                    queue.append(str(nxt))
+
+        ancestor_links = {wiki_link(t_path), *(a["link"] for a in ancestors)}
+        area_set = set(effective_areas)
+        decisions: list[dict[str, Any]] = []
+        for p, f, b, _ in notes:
+            if f.get("archived") or self.role_of(f) != "decision":
+                continue
+            if f.get("status") == "superseded" or f.get("supersededBy"):
+                continue
+            d_areas = set(f.get("areas") or [])
+            linked_anc = f.get("parent") in ancestor_links or f.get("project") in ancestor_links
+            if (area_set and (d_areas & area_set)) or linked_anc or not area_set:
+                decisions.append(
+                    {
+                        "key": f.get("key") or f.get("id") or p.stem,
+                        "link": wiki_link(p),
+                        "title": f.get("title") or p.stem,
+                        "status": f.get("status"),
+                        "areas": list(d_areas),
+                        "body": b.strip()[:800],
+                    }
+                )
+
+        all_areas = self.wiki_areas()
+        file_ownership = [str(fo).strip() for fo in (t_fields.get("fileOwnership") or []) if str(fo).strip()]
+        is_technical = t_role == "item" or t_type in ("tech-spec",)
+        wanted_types = {"code", "architecture", "module", "area"} if is_technical else {"product", "feature", "module", "area"}
+
+        matched_wiki: list[dict[str, Any]] = []
+        catalog_wiki: list[dict[str, Any]] = []
+        for area in sorted(all_areas, key=lambda x: (-int(x.get("level", 3)), x["name"])):
+            is_direct = area["link"] in area_set
+            code_overlap = False
+            if file_ownership and area.get("codePaths"):
+                for fo in file_ownership:
+                    fo_prefix = fo.split("*")[0].rstrip("/")
+                    for cp in area["codePaths"]:
+                        cp_prefix = cp.split("*")[0].rstrip("/")
+                        if fo_prefix and cp_prefix and (fo.startswith(cp_prefix) or cp.startswith(fo_prefix)):
+                            code_overlap = True
+                            break
+            is_singleton_strategic = (not is_technical) and area.get("wikiType") in ("product", "feature")
+            if is_direct or code_overlap or is_singleton_strategic:
+                raw_page = (self.vault / area["path"]).read_text(encoding="utf-8")
+                _, page_body = split_note(raw_page)
+                zones = parse_wiki_zones(page_body)
+                facts_excerpt = (zones.facts or page_body).strip()[:1600]
+                matched_wiki.append(
+                    {
+                        "link": area["link"],
+                        "path": area["path"],
+                        "name": area["name"],
+                        "wikiType": area.get("wikiType"),
+                        "level": area.get("level"),
+                        "summary": area.get("summary"),
+                        "factsExcerpt": facts_excerpt,
+                    }
+                )
+            elif area.get("wikiType") in wanted_types:
+                catalog_wiki.append(
+                    {
+                        "link": area["link"],
+                        "wikiType": area.get("wikiType"),
+                        "level": area.get("level"),
+                        "summary": area.get("summary"),
+                    }
+                )
+
+        return {
+            "target": self.record(t_path, t_fields, t_body.strip()),
+            "ancestors": ancestors,
+            "effectiveAreas": effective_areas,
+            "decisions": decisions,
+            "matchedWikiPages": matched_wiki,
+            "relatedWikiIndex": catalog_wiki,
+        }
+
+    def format_brief_markdown(self, key: str) -> str:
+        """Render a concise Markdown task briefing from `pm.brief(key)`."""
+        data = self.brief(key)
+        t = data["target"]
+        t_id = t.get("key") or t.get("id") or t["path"]
+        lines = [
+            f"# Task Briefing · `{t_id}` — {t.get('title')}",
+            f"- Type: `{t.get('type')}` · Status: `{t.get('status')}` (`{t.get('stage')}`) · Priority: `{t.get('priority')}`",
+        ]
+        if data["effectiveAreas"]:
+            lines.append(f"- Wiki Areas: {', '.join(data['effectiveAreas'])}")
+        if t.get("body"):
+            lines.extend(["", "## Target Description", str(t["body"]).strip()])
+
+        if data["ancestors"]:
+            lines.extend(["", "## Parent Chain (Plan → Project → Goal)"])
+            for anc in data["ancestors"]:
+                pct = f" · {anc['progress']}%" if anc.get("progress") is not None else ""
+                lines.append(f"### {anc['link']} (`{anc['type']}` · `{anc['status']}`{pct}) — {anc['title']}")
+                if anc.get("body"):
+                    lines.append(anc["body"][:900])
+
+        if data["matchedWikiPages"]:
+            lines.extend(["", "## Relevant Wiki Knowledge"])
+            for wp in data["matchedWikiPages"]:
+                lines.append(f"### {wp['link']} (`{wp['wikiType']}`)")
+                if wp.get("summary"):
+                    lines.append(f"*{wp['summary']}*")
+                if wp.get("factsExcerpt"):
+                    lines.append(wp["factsExcerpt"])
+
+        if data["decisions"]:
+            lines.extend(["", "## Active Decisions (ADRs)"])
+            for dec in data["decisions"][:8]:
+                lines.append(f"- {dec['link']} (`{dec['status']}`) — {dec['title']}")
+
+        if data["relatedWikiIndex"]:
+            lines.extend(["", "## Other Wiki Pages on This Altitude"])
+            for cat in data["relatedWikiIndex"][:12]:
+                s_txt = f" — {cat['summary']}" if cat.get("summary") else ""
+                lines.append(f"- {cat['link']} (`{cat['wikiType']}`){s_txt}")
+
+        return "\n".join(lines).rstrip() + "\n"
 
     def backfill_shadow_fields(self) -> int:
         """Ensure all managed notes carry up-to-date 'role' and 'stage' frontmatter fields."""
@@ -987,9 +1492,10 @@ class VaultPM:
                     updated += 1
         return updated
 
-    def doctor(self, *, fix: bool = False) -> dict[str, Any]:
+    def doctor(self, *, fix: bool = False, repo: str | Path | None = None) -> dict[str, Any]:
         """Run vault health checks and optional deterministic repairs."""
         from .views import render_views, sync_vault
+        from .wiki import find_broken_wikilinks
 
         fixed: dict[str, Any] | None = None
         if fix:
@@ -1041,19 +1547,7 @@ class VaultPM:
                     in_review_without_artifact.append(entry)
 
             if spec.role == "container" and spec.rollup and self.stage_of(fields) != "terminal":
-                c_link = wiki_link(path)
-                c_plan_id = fields.get("planId")
-                children = [
-                    r
-                    for cp, r in active
-                    if cp != path
-                    and self.role_of(r) in ("container", "item")
-                    and (
-                        r.get("parent") == c_link
-                        or (c_plan_id and r.get("parentPlanId") == c_plan_id)
-                        or (spec.name == "project" and r.get("project") == c_link and self.role_of(r) == "container")
-                    )
-                ]
+                children = self._direct_rollup_children(path, fields, spec, active)
                 if children:
                     vals = [
                         100
@@ -1073,9 +1567,8 @@ class VaultPM:
 
         broken_links: list[dict[str, str]] = []
         if self.schema.doctor.check_broken_links:
-            link_re = re.compile(r"\[\[([^#|\]]+)(?:[#|][^\]]*)?\]\]")
             scan_files: list[Path] = []
-            for top in ("Start.md", self.schema.config_file):
+            for top in dict.fromkeys(("Start.md", self.schema.config_file, self.schema.paths.map_file)):
                 p = self.vault / top
                 if p.is_file():
                     scan_files.append(p)
@@ -1085,11 +1578,8 @@ class VaultPM:
             for path in scan_files:
                 rel = path.relative_to(self.vault).as_posix()
                 text = path.read_text(encoding="utf-8")
-                # Ignore links inside fenced code blocks (such as examples in Project.md)
-                stripped = re.sub(r"```.*?```", "", text, flags=re.S)
-                for target in link_re.findall(stripped):
-                    if not (self.vault / f"{target}.md").exists() and not (self.vault / target).exists():
-                        broken_links.append({"file": rel, "target": target})
+                for target in find_broken_wikilinks(self.vault, text):
+                    broken_links.append({"file": rel, "target": target})
 
         inbox_notes: list[str] = []
         if self.schema.doctor.check_inbox:
@@ -1098,13 +1588,14 @@ class VaultPM:
                 inbox_notes = sorted(
                     p.relative_to(self.vault).as_posix()
                     for p in inbox_dir.rglob("*.md")
-                    if not p.name.startswith(".")
+                    if not any(part.startswith(".") or part == "_archive" for part in p.relative_to(inbox_dir).parts)
                 )
 
         # Structural entropy guards: stray root items, accidental Untitled/Unbenannt files, invalid managed notes
         allowed_root_names = {
             "Start.md",
             self.schema.config_file.split("/")[0],
+            self.schema.paths.map_file.split("/")[0],
             "AGENTS.md",
             "CLAUDE.md",
             "README.md",
@@ -1163,6 +1654,7 @@ class VaultPM:
 
         views_check = render_views(self, dry_run=True)
         wiki_pending = self.wiki_queue()
+        wiki_health = self._wiki_health_findings(notes, repo=repo)
 
         healthy = (
             not missing_folders
@@ -1175,6 +1667,8 @@ class VaultPM:
             and not untitled_files
             and not invalid_notes
             and not views_check["changedFiles"]
+            and not wiki_health["wikiCodeDrift"]
+            and not wiki_health["wikiSupersededDecisions"]
         )
         return {
             "healthy": healthy,
@@ -1193,6 +1687,10 @@ class VaultPM:
                 "inboxNotes": len(inbox_notes),
                 "viewsOutOfDate": len(views_check["changedFiles"]),
                 "wikiSyncPending": len(wiki_pending),
+                "wikiCodeDrift": len(wiki_health["wikiCodeDrift"]),
+                "wikiSupersededDecisions": len(wiki_health["wikiSupersededDecisions"]),
+                "wikiNeedsReview": len(wiki_health["wikiNeedsReview"]),
+                "wikiMissingZones": len(wiki_health["wikiMissingZones"]),
                 "orphans": len(orphans),
                 "activeInProgress": len(active_in_progress),
                 "archiveCandidates": len(archive_candidates),
@@ -1210,6 +1708,10 @@ class VaultPM:
             "inboxNotes": inbox_notes,
             "viewsOutOfDate": views_check["changedFiles"],
             "wikiSyncPending": wiki_pending,
+            "wikiCodeDrift": wiki_health["wikiCodeDrift"],
+            "wikiSupersededDecisions": wiki_health["wikiSupersededDecisions"],
+            "wikiNeedsReview": wiki_health["wikiNeedsReview"],
+            "wikiMissingZones": wiki_health["wikiMissingZones"],
             "orphans": orphans,
             "activeInProgress": active_in_progress,
             "archiveCandidates": archive_candidates,

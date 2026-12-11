@@ -31,6 +31,8 @@ def test_init_minimal_base_vault_en_and_de_are_healthy(tmp_path: Path) -> None:
     assert (vault_en / "Project.md").is_file()
     assert (vault_en / "AGENTS.md").is_file()
     assert (vault_en / "Start.md").is_file()
+    assert (vault_en / "Projects.md").is_file()
+    assert (vault_en / "wiki" / "Log.md").is_file()
     assert (vault_en / ".obsidian" / "snippets" / "pm-cockpit.css").is_file()
     assert (vault_en / ".obsidian" / "appearance.json").is_file()
     assert (repo_dir / ".obpm-vault").is_file()
@@ -48,6 +50,9 @@ def test_init_minimal_base_vault_en_and_de_are_healthy(tmp_path: Path) -> None:
     vault_de = tmp_path / "vault-de"
     init_vault(vault_de, name="Beta Projekt", prefix="BET", locale="de")
     assert "Wartet auf mich" in (vault_de / "Start.md").read_text(encoding="utf-8")
+    assert (vault_de / "Projekte.md").is_file()
+    assert not (vault_de / "Projects.md").exists()
+    assert (vault_de / "wiki" / "Log.md").is_file()
     pm_de = VaultPM(vault_de)
     assert pm_de.doctor()["healthy"] is True
 
@@ -110,7 +115,7 @@ def test_minimal_workflow_gates_dependencies_rollup_and_wiki_sync(tmp_path: Path
     # Views were already auto-refreshed on new/update/complete
     rv = render_views(pm, dry_run=True)
     assert rv["changedFiles"] == []
-    map_text = (vault / "wiki" / "Project-Map.md").read_text(encoding="utf-8")
+    map_text = (vault / "Projects.md").read_text(encoding="utf-8")
     assert "Onboarding Flow" in map_text
     assert "⚙️ Operations" in map_text
     doc = pm.doctor()
@@ -258,15 +263,45 @@ types:
 
 
 def test_software_development_domain_cascading_rollup_and_gate2(tmp_path: Path) -> None:
+    from obpm.wiki import create_wiki_page
+
     domains = list_domains()
     assert any(d["slug"] == "software-development" for d in domains)
 
     vault = tmp_path / "soft-vault"
     init_vault(vault, name="WeBrand Next", prefix="WBN", locale="en", domain="Software Development")
-    _add_wiki_area(vault, "Core Engine", icon="🧠")
-
     pm = VaultPM(vault)
-    proj = pm.new("project", "Search v2", status="planned", areas=["Core Engine"])
+
+    # Singletons (Layer 4 Features.md & Layer 5 Product.md) + central Log.md exist out-of-the-box
+    assert (vault / "wiki" / "Product.md").is_file()
+    assert (vault / "wiki" / "Features.md").is_file()
+    assert (vault / "wiki" / "Log.md").is_file()
+    assert (vault / "Projects.md").is_file()
+
+    create_wiki_page(pm, "module", "Core Engine", summary="Search & vector indexing subsystem")
+
+    # Non-wiki dashboard files inside wiki/ (e.g. legacy department views) are ignored by strict discovery
+    (vault / "wiki" / "Abteilungen").mkdir(parents=True)
+    (vault / "wiki" / "Abteilungen" / "Product.md").write_text("# Department View\n", encoding="utf-8")
+    discovered_paths = {a["path"] for a in pm.wiki_areas()}
+    assert "wiki/Abteilungen/Product.md" not in discovered_paths
+    assert "wiki/modules/Core Engine.md" in discovered_paths
+
+    goal = pm.new("release", "v1.1 Milestone", status="planned")
+    proj = pm.new(
+        "project",
+        "Search v2",
+        status="planned",
+        areas=["Core Engine"],
+        extra_fields={"release": goal["id"]},
+    )
+    proj2 = pm.new(
+        "project",
+        "Voice Control",
+        status="planned",
+        depends_on=[proj["id"]],
+        extra_fields={"release": goal["id"]},
+    )
     feat = pm.new("feature", "Semantic Search", parent=proj["id"], status="ready-for-development")
     spec = pm.new("tech-spec", "Vector Index Spec", parent=feat["id"], status="ready-for-development")
     t1 = pm.new(
@@ -284,10 +319,12 @@ def test_software_development_domain_cascading_rollup_and_gate2(tmp_path: Path) 
     assert pm.get(t1["key"])["landedCommit"] == "abc1234"
     assert any(w["reason"] == "gate2-high-risk" for w in pm.waiting_on_human())
 
-    # Standard task auto-completes
+    # Standard task auto-completes -> Goal/Release auto-activates from planned -> active!
     c2 = pm.complete(t2["key"], artifact="def5678")
     assert c2["result"] == "done"
     assert pm.get(spec["id"])["progress"] == 50
+    assert pm.get(goal["id"])["status"] == "active"
+    assert pm.get(goal["id"])["progress"] == 25  # Search v2 is at 50%, Voice Control at 0% -> Goal at 25%
 
     # Human signs off high-risk task -> Tech-Spec auto-completes (autoCompleteWithParent=True)
     # -> Feature Plan moves to in-review (Feature-Level Gate 2)!
@@ -297,10 +334,30 @@ def test_software_development_domain_cascading_rollup_and_gate2(tmp_path: Path) 
     assert pm.get(feat["id"])["status"] == "in-review"
     assert pm.get(feat["id"])["progress"] == 100
 
-    # Human accepts Feature Plan -> Project rolls up to in-review
+    # Human accepts Feature Plan -> Project 1 rolls up to in-review (100%), Goal reaches 50%
     pm.update(feat["id"], status="completed")
     assert pm.get(proj["id"])["status"] == "in-review"
     assert pm.get(proj["id"])["progress"] == 100
+    assert pm.get(goal["id"])["progress"] == 50
+
+    # Complete Project 1 & Project 2 -> Goal/Release rolls up to ready-to-ship (100% review)!
+    pm.update(proj["id"], status="completed")
+    t_voice = pm.new("task", "Push-to-talk shortcut", parent=proj2["id"], status="to-do")
+    pm.complete(t_voice["key"], artifact="999aaaa")
+    pm.update(proj2["id"], status="completed")
+    goal_after = pm.get(goal["id"])
+    assert goal_after["progress"] == 100
+    assert goal_after["status"] == "ready-to-ship"
+    assert goal_after["stage"] == "review"
+
+    # Strategic Projects.md Mermaid diagram maps Projects -> Goal without cluttering Tech-Specs
+    projects_map = (vault / "Projects.md").read_text(encoding="utf-8")
+    assert "Search v2" in projects_map
+    assert "Voice Control" in projects_map
+    assert "v1.1 Milestone" in projects_map
+    assert "Vector Index Spec" not in projects_map
+    assert "==>" in projects_map  # Project dependency edge
+    assert "-->" in projects_map  # Project -> Goal edge
 
 
 def test_parent_cycle_detection_and_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

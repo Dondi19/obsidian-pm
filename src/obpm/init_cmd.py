@@ -8,6 +8,7 @@ import shutil
 from typing import Any
 
 from .engine import VaultPM
+from .git_sensor import resolve_repo_path
 from .schema import render_note, split_note
 from .vault import VAULT_POINTER_FILE, slugify
 from .views import sync_vault
@@ -74,9 +75,24 @@ def _localize_base_text(text: str, *, name: str, prefix: str, start_at: int, loc
     return text
 
 
+def _localize_project_md_for_de(project_md_path: Path) -> None:
+    """Adapt mapFile and Product singleton path inside Project.md when locale is German."""
+    if not project_md_path.is_file():
+        return
+    raw = project_md_path.read_text(encoding="utf-8")
+    updated = raw.replace("mapFile: Projects.md", "mapFile: Projekte.md").replace(
+        "singletonFile: wiki/Product.md", "singletonFile: wiki/Produkt.md"
+    )
+    if updated != raw:
+        project_md_path.write_text(updated, encoding="utf-8")
+
+
 def _write_localized_start_and_wiki(target: Path, *, name: str, locale: str) -> None:
     if locale != "de":
         return
+    (target / "Projects.md").unlink(missing_ok=True)
+    _localize_project_md_for_de(target / "Project.md")
+
     start_de = f"""---
 cssclasses:
   - pm-wide
@@ -86,7 +102,7 @@ cssclasses:
 # {name} · Cockpit
 
 > [!abstract] Navigation
-> **[[Start|🏠 Cockpit]]** · [[Boards/Plans.base|🧩 Pläne]] · [[Boards/Items.base|☑️ Aufgaben]] · [[wiki/Home|🧠 Project Brain]] · [[wiki/Project-Map|🗺️ Projekt-Landkarte]] · [[Project|⚙️ Projekt-Setup]]
+> **[[Start|🏠 Cockpit]]** · [[Projekte|🗺️ Projekte & Goals]] · [[Boards/Plans.base|🧩 Pläne]] · [[Boards/Items.base|☑️ Aufgaben]] · [[wiki/Home|🧠 Project Brain]] · [[wiki/Log|📜 Wiki-Log]] · [[Project|⚙️ Projekt-Setup]]
 
 <!-- OBPM:AUTO-KPI:START -->
 > [!kpi-row]
@@ -99,7 +115,7 @@ cssclasses:
 
 ![[Boards/Cockpit.base#Waiting on Human]]
 
-## 🧩 Aktive Vorhaben
+## 🧩 Aktive Projekte & Pläne
 
 ![[Boards/Cockpit.base#Active Plans]]
 
@@ -125,14 +141,20 @@ cssclasses:
 # {name} · Project Brain
 
 > [!abstract] Navigation
-> [[Start|🏠 Cockpit]] · **[[wiki/Home|🧠 Project Brain]]** · [[wiki/Project-Map|🗺️ Projekt-Landkarte]] · [[Project|⚙️ Projekt-Setup]]
+> [[Start|🏠 Cockpit]] · [[Projekte|🗺️ Projekte & Goals]] · **[[wiki/Home|🧠 Project Brain]]** · [[wiki/Log|📜 Wiki-Log]] · [[Project|⚙️ Projekt-Setup]]
 
-> [!hero] 🧠 Dauerhaftes Projektwissen
-> Das Wiki beschreibt den **aktuellen Bestand** dieses Projekts — dauerhafte Themenbereiche und getroffene Entscheidungen. Veränderungen laufen über Pläne & Aufgaben im Cockpit und fließen nach Abschluss per `wikiSync` hier zurück.
+> [!hero] 🧠 Selbstpflegendes Projektwissen
+> Das Wiki spiegelt die PM-Pyramide über 5 klare Flughöhen — von karpathisch wachsenden Code-Mechanismen über verifizierte Architektur, technische Produkt-Module und die Features-Roadmap bis zum ausgelieferten Produktstand. Alle Änderungen stehen zentral in [[wiki/Log|📜 Wiki-Log]].
 
-## 📚 Wissensbereiche
+<!-- OBPM:AUTO-WIKI-DRIFT:START -->
+> [!success] 🟢 Wiki-Autopilot aktuell · Keine offenen Abweichungen
+<!-- OBPM:AUTO-WIKI-DRIFT:END -->
 
-*Lege für jede dauerhafte Themen-Säule eine eigene Seite in `wiki/` an (mit `icon: 📚` im Frontmatter und `![[Boards/Linked.base]]` am Ende) und verlinke sie hier.*
+## 📚 Wissensschichten
+
+<!-- OBPM:AUTO-WIKI-HOME:START -->
+*Noch keine Wiki-Seiten vorhanden. Lege eine Seite mit `obpm wiki new area "<Titel>"` an.*
+<!-- OBPM:AUTO-WIKI-HOME:END -->
 
 ## ⚖️ Entscheidungen
 
@@ -142,27 +164,32 @@ cssclasses:
 
     map_de = f"""---
 cssclasses:
-  - pm-wiki
+  - pm-wide
+  - pm-cockpit
 ---
 
-# {name} · Projekt-Landkarte
+# {name} · Projekte & Goals
 
 > [!abstract] Navigation
-> [[Start|🏠 Cockpit]] · [[wiki/Home|🧠 Project Brain]] · **[[wiki/Project-Map|🗺️ Projekt-Landkarte]]** · [[Project|⚙️ Projekt-Setup]]
+> [[Start|🏠 Cockpit]] · **[[Projekte|🗺️ Projekte & Goals]]** · [[Boards/Plans.base|🧩 Pläne]] · [[Boards/Items.base|☑️ Aufgaben]] · [[wiki/Home|🧠 Project Brain]] · [[wiki/Log|📜 Wiki-Log]] · [[Project|⚙️ Projekt-Setup]]
 
 <!-- OBPM:AUTO-KPI:START -->
 <!-- OBPM:AUTO-KPI:END -->
 
-## 🗺️ Abhängigkeiten & Wissensbereiche
+## 🗺️ Projekt- & Goal-Landkarte
 
 <!-- OBPM:AUTO-MAP:START -->
 ```mermaid
 flowchart LR
-    EMPTY["Noch keine Vorhaben angelegt"]
+    EMPTY["Noch keine Projekte oder Vorhaben angelegt"]
 ```
 <!-- OBPM:AUTO-MAP:END -->
+
+## 📁 Projekte & Goals
+
+![[Boards/Projects.base]]
 """
-    (target / "wiki" / "Project-Map.md").write_text(map_de, encoding="utf-8")
+    (target / "Projekte.md").write_text(map_de, encoding="utf-8")
 
 
 def init_vault(
@@ -236,12 +263,14 @@ def init_vault(
             locale=clean_locale,
         )
         (target / "Project.md").write_text(render_note(fm, rendered_body), encoding="utf-8")
+        if clean_locale == "de":
+            _localize_project_md_for_de(target / "Project.md")
 
     # Ensure clean empty Inbox & decisions folders exist
     (target / "Inbox").mkdir(parents=True, exist_ok=True)
     (target / "wiki" / "decisions").mkdir(parents=True, exist_ok=True)
 
-    # Optional code-repo pointer (.obpm-vault)
+    # Optional code-repo pointer (.obpm-vault) + repo frontmatter on Project.md when git repo
     pointer_written: str | None = None
     if repo_dir:
         repo_path = Path(repo_dir).expanduser().resolve()
@@ -250,6 +279,11 @@ def init_vault(
         pointer_path = repo_path / VAULT_POINTER_FILE
         pointer_path.write_text(f"{target.as_posix()}\n", encoding="utf-8")
         pointer_written = pointer_path.as_posix()
+        if resolve_repo_path(target, explicit_repo=repo_path) is not None:
+            project_md_path = target / "Project.md"
+            p_fm, p_body = split_note(project_md_path.read_text(encoding="utf-8"))
+            p_fm["repo"] = repo_path.as_posix()
+            project_md_path.write_text(render_note(p_fm, p_body), encoding="utf-8")
 
     pm = VaultPM(target)
     sync_result = sync_vault(pm, dry_run=False)

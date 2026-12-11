@@ -1,98 +1,70 @@
 ---
 name: obsidian-pm
-description: Schema-driven Obsidian Project Management & Project Brain workflow using the global `obpm` CLI. Use when managing any project vault (reading context, creating/updating plans, tasks, decisions, running rollups/doctor/wiki-sync, adapting Project.md schemas) OR when setting up a brand-new project vault via the interactive 5-question onboarding interview.
+description: Schema-driven Obsidian Project Management & 5-layer Karpathy Project Brain workflow using the global `obpm` CLI. Use when managing any project vault (reading context/briefings, creating/updating releases/goals, projects, plans, tasks, ADRs, running Karpathy wiki delta/context/apply/ack/lint, adapting Project.md schemas) OR when setting up a brand-new project vault via the interactive onboarding interview.
 ---
 
-# Obsidian PM & Project Brain (`obpm`)
+# Obsidian PM & 5-Layer Karpathy Project Brain (`obpm`)
 
-This skill enables human-AI collaboration on **any kind of project** (software, real estate, marketing, research, operations, personal) using an Obsidian vault whose structure and rules live in `Project.md` and are enforced by the global **`obpm`** CLI.
+This skill powers human-AI collaboration using an Obsidian vault split into two clean halves enforced by `Project.md` and **`obpm`**:
+1. **Project Department (`Start.md` & `Projects.md` / `Projekte.md`):** Daily cockpit, strategic `Projects ──► Goals/Releases` Mermaid diagram, Project Cards with summaries + linked plans, and Releases as true Goals/Milestones (`rollup: true`).
+2. **5-Layer Karpathy Project Wiki (`wiki/`):**
+   - **1. `code` (`wiki/code/*`):** Karpathy building blocks & technical mechanisms (driven by Git commits + tickets)
+   - **2. `architecture` (`wiki/architecture/*`):** System Mermaid diagrams (linked to `code/*`) & verified current state
+   - **3. `module` (`wiki/modules/*`):** Technical parts/subsystems of the product (driven by completed plans)
+   - **4. `feature` (`wiki/Features.md` singleton):** Functional roadmap — capabilities available today + upcoming via projects
+   - **5. `product` (`wiki/Product.md` / `wiki/Produkt.md` singleton):** Pure shipped product truth from achieved Goals/Releases
+   - **Cross-cutting:** `wiki/decisions/*` (bitemporal ADRs) & **`wiki/Log.md`** (central audit trail of all wiki & ADR changes)
 
 ---
 
 ## Mode 1: Working Inside an Existing Project Vault
 
-### 1. Always Load Context First
-At the start of any PM task (or when joining a project), run:
-
+### 1. Always Load Context & Task Briefing First
 ```sh
 obpm context --format markdown
+obpm brief <KEY> --format markdown   # Before starting a specific ticket, plan, project, or release!
 ```
+*(Pass `--vault <path>` if outside the vault without a `.obpm-vault` pointer.)*
 
-*(Pass `--vault <path>` if you are outside the vault and there is no `.obpm-vault` pointer in the current repository.)*
-
-This single call gives you:
-- The vault's exact **configured types, folders, allowed statuses, stage mappings, and custom fields**
-- All durable **Wiki Areas**
-- The **Project Context & Agent Rules** from `Project.md`
-- The live snapshot (**Waiting on Human**, **Ready Items**, **Active Work**, **Wiki-Sync Pending**)
-
-### 2. Core Commands (Always Use `obpm` Instead of Hand-Editing Frontmatter)
-- **Inspect:** `obpm schema`, `obpm list [--type T] [--stage S] [--area A] [--field k=v]`, `obpm get <KEY>`, `obpm ready`, `obpm wiki-queue`
-- **Create:** `obpm new <type> "<title>" [--parent P] [--area A] [--depends-on D] [--priority P] [--status S] [--field k=v] [--body-file F | --body-stdin]`
+### 2. Core PM & Wiki Commands (Never Hand-Edit Frontmatter Counters or Rollups)
+- **Inspect:** `obpm schema`, `obpm list [--type T] [--stage S] [--area A]`, `obpm get <KEY>`, `obpm ready`, `obpm brief <KEY> --format markdown`
+- **Create:** `obpm new <type> "<title>" [--parent P] [--area A] [--depends-on D] [--priority P] [--status S] [--field release=<GOAL>] [--body-file F]`
 - **Agent Lifecycle Hooks:**
-  - Start work (1 call): `obpm start <KEY> [--session "<host>:<id>"]` *(sets first `active` status + `agentPhase: implementing` + links session)*
+  - Start work: `obpm start <KEY> [--session "<host>:<id>"]`
   - Enter QA/review: `obpm phase <KEY> validating`
-  - Complete / land: `obpm complete <KEY> [--artifact <commit-or-link>] [--require-gate2]` *(rolls up ancestors & refreshes KPI/Mermaid views)*
-- **Update:** `obpm status <KEY> <status>`, `obpm comment <KEY> "..."`, `obpm link-session <KEY> "<host>:<id>"`, `obpm update <KEY> [--field k=v] [--parent P] [--area A] ...`
-- **Wiki Sync:** Update the target wiki area page(s) in concise prose, then run `obpm wiki-sync <ID> synced`
-- **Structure & Health:** `obpm sync` (after editing `Project.md`), `obpm doctor` (read-only audit), `obpm doctor --fix` (safe deterministic repairs: missing folders, shadow `role`/`stage` fields, rollups, KPI/Mermaid views)
+  - Complete / land: `obpm complete <KEY> [--artifact <commit-or-link>] [--require-gate2]` *(cascades `Ticket -> Plan -> Project -> Goal/Release` & refreshes `Start.md` / `Projects.md`)*
+- **Bitemporal ADRs (Logged automatically in `wiki/Log.md`):**
+  - `obpm new decision "<title>" --status accepted [--supersedes <OLD_KEY>] --area "<Page>"`
+  - `obpm supersede <OLD_KEY> <NEW_KEY>`
+- **Karpathy Many-to-Many Wiki Management (Never 1 Page/Module per Ticket!):**
+  - **Step 1 — Inspect Full Index & Deltas:** `obpm wiki delta --format markdown` *(shows top-down 5-layer index + all unsynced tickets, completed plans/projects/goals, code drift, and Inbox notes)*
+  - **Step 2a — Skip / Acknowledge Trivial Deltas:** `obpm wiki ack [page] --from-ticket <KEY> --reason "Trivial fix, no mechanism change"` *(clears drift/`needsReview` or marks ticket `not-needed` and logs in `wiki/Log.md`)*
+  - **Step 2b — Merge into Existing Page (Default ~80%):**
+    1. `obpm wiki context "<Page-or-Plan>" --format markdown` *(delivers layer-specific data, `OBPM:LAYOUT` / `defaultLayout` blueprint, and CSS Baustein syntax)*
+    2. `obpm wiki apply "<Page>" --facts-file <file> [--section "<Heading>"] [--from-ticket K1 --from-ticket K2] [--from-plan P1] --reason "..."` *(link/shrink safety brakes, preserves `HUMAN-NOTES`, flags `architecture` hubs, writes `wiki/Log.md`)*
+  - **Step 2c — Create / Split Only for Standalone Mechanisms or Subsystems:** `obpm wiki new <code|architecture|module> "<Title>" --summary "..." [--code-path "src/**"] [--parent-concept "<Arch>"]`
+  - **Page Blueprint & Graph Hygiene:** `obpm wiki layout "<Page>"` *(customize per page via invisible `<!-- OBPM:LAYOUT ... -->` YAML comment below frontmatter — never put nested layout objects in YAML frontmatter)*, `obpm wiki lint`, `obpm wiki status`, `obpm wiki install-hook`
+- **Structure & Health:** `obpm sync`, `obpm doctor`, `obpm doctor --fix`
 
 ### 3. Universal Human-AI Invariants
-1. **Follow `Project.md` rules first:** Every project can define its own domain rules, taboos, and gates inside `Project.md`.
-2. **Gate 1 (`unstarted`):** Do not execute items under a `gate1: true` container while the container is still `unstarted` (e.g. `draft`).
-3. **Gate 2 (`review`):** Containers rolling up to `review` (or high-risk items with `requireGate2: true`) wait for explicit human acceptance before moving to `terminal`.
-4. **Customizing a running project:** When the user asks to add a type, status, folder, or custom field (e.g. *"add status `permit-review` before `done`"* or *"add field `budget`"*), edit the YAML block in `Project.md` and immediately run `obpm sync && obpm doctor`.
+1. **Follow `Project.md` rules first.**
+2. **Gate 1 (`unstarted`):** Never execute items under a `gate1: true` container while it is still `unstarted` (`draft`).
+3. **Gate 2 (`review`):** Containers rolling up to `review` (`in-review` / `ready-to-ship`) wait for explicit human acceptance before moving to `terminal`.
 
 ---
 
 ## Mode 2: Setting Up a New Project Vault (Interactive 5-Question Onboarding)
 
-Trigger this flow whenever the user asks to create or set up a new project vault (e.g., *"set up a new Obsidian PM vault for X"*, *"richte mir ein neues Projekt-Vault ein"*).
-
-Run a **fast 2-round interview** so the user never faces a cold 20-question form:
-
-### Round 1 — Question 1 (Open Pitch)
-Ask **Question 1** first (in the user's language):
-1. **Goal, Scope & Frame:** *"What is this project about, what is the main goal, which language should the vault use (`de`/`en`), where should the vault folder live — and is there a linked code repository?"*
-
-### Round 2 — Tailored Proposals for Questions 2–5
-Using the user's answer from Round 1, check `obpm domains` for matching built-in domain templates and present **concrete, tailored defaults** for Questions 2–5 in one compact message (so the user can simply approve or tweak):
-
-2. **Work Structure & Status Flow:** Propose either the minimal Base-Vault (`plan` + `task` + `decision`), a matching domain `.md` (e.g., `Software Development.md`), or custom container/item types & statuses mapped to the 5 semantic stages (`unstarted | ready | active | review | terminal`).
-3. **Durable Knowledge Areas (Wiki Pillars):** Propose 3–6 domain-specific wiki area pages (with fitting emojis/icons) that describe the lasting state of the project.
-4. **Human-AI Boundaries (Gates & Taboos):** Propose clear Gate 1 / Gate 2 boundaries and domain-specific taboos (e.g., no external emails/contracts/deploys/budget commitments without human sign-off).
-5. **Custom Fields & First Live Content:** Suggest useful custom fields (e.g., `budget`, `deadline`, `owner`, or `fileOwnership`) and ask if the user already has 1–3 initial plans, open decisions, or tasks to populate the cockpit immediately.
-
-### Execution (After User Confirms)
-Once the user gives the Go:
-1. Run `obpm init "<vault_path>" --name "<name>" --prefix "<PREFIX>" --locale "<de|en>" [--domain "<domain>"] [--repo "<repo_path>"]`.
-2. Tailor `Project.md` with the agreed YAML schema (types, folders, statuses, extra fields, doctor rules), **Project Context**, and **Agent Rules & Human Gates**.
-3. Create the agreed `wiki/<Area>.md` pages (each with `icon: <emoji>` in frontmatter and `![[Boards/Linked.base]]` embedded at the bottom) and link them cleanly on `wiki/Home.md`.
-4. Run `obpm sync` so all custom folders exist.
-5. Create any initial plans, decisions, or tasks via `obpm new`.
-6. Run `obpm doctor --fix` and verify `healthy: true`, then give the user a concise summary of the ready-to-open Obsidian vault.
+Run a fast 2-round interview whenever the user asks to set up a new project vault:
+1. **Round 1 (Open Pitch):** Ask about project goal, scope, language (`de`/`en`), target folder, and optional linked Git repository.
+2. **Round 2 (Tailored Proposals for Questions 2–5):** Check `obpm domains` and propose concrete defaults for work structure (`Base-Vault` vs. `Software Development`), initial architecture/module pages, Gate 1/2 taboos, and initial projects/goals/plans.
+3. **Execution (After Go):** Run `obpm init "<vault>" --name "<name>" --prefix "<PFX>" --locale "<de|en>" [--domain "Software Development"] [--repo "<repo>"]`, tailor `Project.md`, seed initial `wiki/` pages and plans/projects via `obpm`, and verify `obpm doctor --fix` (`healthy: true`).
 
 ---
 
 ## Mode 3: Vault Cleanup & Hygiene Routine (Read-Only First)
 
-Trigger this routine **only** when the user explicitly asks to audit, clean up, or check vault/wiki hygiene (never unprompted during normal feature/task work):
-
-1. **Read-Only Audit First:**
-   ```sh
-   obpm doctor
-   ```
-   Inspects broken wikilinks, `strayRootItems` (unexpected files/folders in the vault root), `untitledFiles` (`Untitled*` / `Unbenannt*`), `invalidNotes` (missing/unknown `type` or invalid `status`), rollup drift, outdated auto-views, `Inbox/` notes, `orphans`, stale `activeInProgress`, `wikiSyncPending`, and `archiveCandidates`.
-2. **Safe Deterministic Auto-Fix:**
-   ```sh
-   obpm doctor --fix
-   ```
-   Automatically creates missing schema folders, syncs `role`/`stage` shadow fields, recalculates all container `progress` rollups, and refreshes KPI/Mermaid auto-views — without deleting or rewriting any human prose.
-3. **Human-Gated Triage (Ask Before Mutating):**
-   Present a short, grouped list of items needing human judgment and **wait for explicit confirmation** before changing them:
-   - `strayRootItems` & `untitledFiles` → move into the proper folder (`wiki/`, `Inbox/`, `Attachments/`) or delete
-   - `invalidNotes` → repair frontmatter `type`/`status` via `obpm update`
-   - `inboxNotes` → convert into structured plans/tasks/decisions via `obpm new` or discard
-   - `wikiSyncPending` → update the linked `wiki/` area page(s) in concise prose, then mark `obpm wiki-sync <ID> synced`
-   - `archiveCandidates` & stale `activeInProgress` → archive completed items via `obpm archive <KEY>` or reset/close stale items
-
+Trigger **only** when the user explicitly asks to audit or clean up vault/wiki hygiene:
+1. Run `obpm doctor` and `obpm wiki lint` (read-only).
+2. Run `obpm doctor --fix` for safe deterministic repairs (missing folders/singletons, shadow fields, rollups, `Projects.md` & `Home.md` views).
+3. Present any items requiring human judgment (`strayRootItems`, `untitledFiles`, `invalidNotes`, `orphanPages`, `oversizedPages`, `inboxNotes`, open `wiki delta` items) and wait for confirmation before mutating.
