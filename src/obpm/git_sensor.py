@@ -26,9 +26,15 @@ def resolve_repo_path(
     vault_root: Path,
     schema_repo: str | None = None,
     explicit_repo: str | Path | None = None,
+    schema_repos: dict[str, str] | None = None,
 ) -> Path | None:
-    """Resolve an optional linked Git repository without raising when absent."""
+    """Resolve an optional linked Git repository (by path or configured alias) without raising when absent."""
     raw = str(explicit_repo).strip() if explicit_repo else (schema_repo.strip() if schema_repo else "")
+    if raw and schema_repos and raw in schema_repos:
+        raw = schema_repos[raw].strip()
+    if not raw and schema_repos:
+        first_val = next(iter(schema_repos.values()), "")
+        raw = first_val.strip()
     if not raw:
         return None
     candidate = Path(raw).expanduser()
@@ -256,16 +262,9 @@ def install_post_commit_hook(
     vault_root: Path,
     *,
     obpm_bin: str = "obpm",
+    hook_names: tuple[str, ...] = ("post-commit", "post-merge"),
 ) -> dict[str, Any]:
-    """Install or update an idempotent Git post-commit hook that triggers `obpm wiki on-commit`."""
-    hook_proc = _run_git(repo_path, ["rev-parse", "--git-path", "hooks/post-commit"])
-    if hook_proc is None or hook_proc.returncode != 0 or not hook_proc.stdout.strip():
-        raise ValueError(f"Could not locate git hooks directory for repo: {repo_path}")
-
-    raw_hook = Path(hook_proc.stdout.strip())
-    hook_path = raw_hook if raw_hook.is_absolute() else (repo_path / raw_hook).resolve()
-    hook_path.parent.mkdir(parents=True, exist_ok=True)
-
+    """Install or update idempotent Git post-commit & post-merge hooks that trigger `obpm wiki on-commit`."""
     block = "\n".join(
         [
             HOOK_START,
@@ -275,27 +274,43 @@ def install_post_commit_hook(
         ]
     )
 
-    if hook_path.is_file():
-        existing = hook_path.read_text(encoding="utf-8")
-        pattern = re.compile(rf"{re.escape(HOOK_START)}.*?{re.escape(HOOK_END)}", re.S)
-        if pattern.search(existing):
-            updated = pattern.sub(lambda _: block, existing, count=1)
-            status = "updated"
-        else:
-            sep = "" if not existing or existing.endswith("\n") else "\n"
-            extra_nl = "" if not existing.strip() else "\n"
-            updated = f"{existing}{sep}{extra_nl}{block}\n"
-            status = "appended"
-    else:
-        updated = f"#!/usr/bin/env sh\n\n{block}\n"
-        status = "installed"
+    installed_paths: list[str] = []
+    statuses: dict[str, str] = {}
+    for h_name in hook_names:
+        hook_proc = _run_git(repo_path, ["rev-parse", "--git-path", f"hooks/{h_name}"])
+        if hook_proc is None or hook_proc.returncode != 0 or not hook_proc.stdout.strip():
+            raise ValueError(f"Could not locate git hooks directory for repo: {repo_path}")
 
-    hook_path.write_text(updated, encoding="utf-8")
-    current_mode = hook_path.stat().st_mode
-    hook_path.chmod(current_mode | 0o111)
+        raw_hook = Path(hook_proc.stdout.strip())
+        hook_path = raw_hook if raw_hook.is_absolute() else (repo_path / raw_hook).resolve()
+        hook_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if hook_path.is_file():
+            existing = hook_path.read_text(encoding="utf-8")
+            pattern = re.compile(rf"{re.escape(HOOK_START)}.*?{re.escape(HOOK_END)}", re.S)
+            if pattern.search(existing):
+                updated = pattern.sub(lambda _: block, existing, count=1)
+                status = "updated"
+            else:
+                sep = "" if not existing or existing.endswith("\n") else "\n"
+                extra_nl = "" if not existing.strip() else "\n"
+                updated = f"{existing}{sep}{extra_nl}{block}\n"
+                status = "appended"
+        else:
+            updated = f"#!/usr/bin/env sh\n\n{block}\n"
+            status = "installed"
+
+        hook_path.write_text(updated, encoding="utf-8")
+        current_mode = hook_path.stat().st_mode
+        hook_path.chmod(current_mode | 0o111)
+        installed_paths.append(hook_path.as_posix())
+        statuses[h_name] = status
+
     return {
-        "status": status,
-        "hookPath": hook_path.as_posix(),
+        "status": statuses.get("post-commit") or next(iter(statuses.values()), "installed"),
+        "hooks": statuses,
+        "hookPath": installed_paths[0],
+        "hookPaths": installed_paths,
         "repo": repo_path.as_posix(),
         "vault": vault_root.as_posix(),
         "obpmBin": obpm_bin,

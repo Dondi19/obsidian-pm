@@ -1866,32 +1866,78 @@ def ack_wiki_page(
 
 
 def handle_post_commit(pm: VaultPM, *, repo: str | Path | None = None) -> dict[str, Any]:
-    """Detect code drift after a git commit (only on git-drift-enabled pages) and refresh views."""
+    """Detect code drift after a git commit/merge, auto-record unlogged drifted commits in wiki/Log.md, and refresh views."""
     from .views import compute_wiki_status, render_views
 
-    repo_path = resolve_repo_path(pm.vault, pm.schema.repo, repo)
+    repo_path = resolve_repo_path(pm.vault, pm.schema.repo, repo, pm.schema.repos)
     if repo_path is None:
-        return {"active": False, "driftedPages": [], "changedViews": []}
+        return {"active": False, "driftedPages": [], "loggedCommits": [], "changedViews": []}
 
     commit_info = get_last_commit_info(repo_path)
     statuses = compute_wiki_status(pm, repo=repo_path)
-    drifted = [
-        {
-            "path": s["path"],
-            "link": s["link"],
-            "name": s["name"],
-            "commitCount": (s.get("codeDrift") or {}).get("commitCount", 0),
-            "files": (s.get("codeDrift") or {}).get("files", []),
-        }
-        for s in statuses
-        if s["signal"] == "red"
-    ]
+    drifted: list[dict[str, Any]] = []
+    commit_order: list[str] = []
+    commit_meta: dict[str, dict[str, Any]] = {}
+
+    for s in statuses:
+        if s["signal"] != "red":
+            continue
+        cd = s.get("codeDrift") or {}
+        drifted.append(
+            {
+                "path": s["path"],
+                "link": s["link"],
+                "name": s["name"],
+                "commitCount": cd.get("commitCount", 0),
+                "files": cd.get("files", []),
+            }
+        )
+        # git log returns newest-first; iterate reversed so oldest unlogged commit is logged first
+        for c in reversed(cd.get("commits") or []):
+            sha = str(c.get("sha") or "").strip()
+            if not sha:
+                continue
+            if sha not in commit_meta:
+                commit_order.append(sha)
+                commit_meta[sha] = {"subject": str(c.get("subject") or "").strip(), "pages": []}
+            if s["link"] not in commit_meta[sha]["pages"]:
+                commit_meta[sha]["pages"].append(s["link"])
+
+    logged_commits: list[str] = []
+    if commit_order and not pm.schema.legacy_mode:
+        log_rel = Path(pm.schema.paths.log_file)
+        log_full = pm.vault / log_rel
+        existing_log = log_full.read_text(encoding="utf-8") if log_full.is_file() else ""
+        prefix_pat = re.compile(rf"\b({re.escape(pm.schema.prefix)}\.\d+)\b")
+        with pm.locked():
+            for sha in commit_order:
+                if f"`commit`" in existing_log and f"`{sha}`" in existing_log:
+                    continue
+                meta = commit_meta[sha]
+                subj = meta["subject"]
+                src_parts: list[str] = []
+                for tk in dict.fromkeys(prefix_pat.findall(subj)):
+                    t_rel = Path(pm.schema.types["task"].folder if "task" in pm.schema.types else "tasks") / f"{tk}.md"
+                    if (pm.vault / t_rel).is_file():
+                        src_parts.append(f"[[{t_rel.with_suffix('').as_posix()}|{tk}]]")
+                src_parts.append(f"`{sha}`")
+                append_wiki_log(
+                    pm,
+                    action="commit",
+                    wiki_type="git-drift",
+                    source_label=" · ".join(src_parts),
+                    reason=subj,
+                    flagged=meta["pages"],
+                )
+                logged_commits.append(sha)
+
     views_res = render_views(pm, dry_run=False, repo=repo_path)
     return {
         "active": True,
         "repo": repo_path.as_posix(),
         "commit": commit_info,
         "driftedPages": drifted,
+        "loggedCommits": logged_commits,
         "changedViews": views_res["changedFiles"],
     }
 

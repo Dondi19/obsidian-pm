@@ -228,6 +228,7 @@ class ProjectSchema:
     domain: str = "general"
     canvas: str | None = None
     repo: str | None = None
+    repos: dict[str, str] = field(default_factory=dict)
     config_file: str = "Project.md"
     paths: PathConfig = field(default_factory=PathConfig)
     types: dict[str, TypeSpec] = field(default_factory=dict)
@@ -288,6 +289,16 @@ class ProjectSchema:
                 return False
         return bool(self.wiki_types)
 
+    def all_repos(self) -> dict[str, str]:
+        """Return all configured Git repositories as {alias: path}."""
+        out: dict[str, str] = {}
+        if self.repo and self.repo not in self.repos.values():
+            out["default"] = self.repo
+        for k, v in self.repos.items():
+            if v:
+                out[k] = v
+        return out
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -297,6 +308,7 @@ class ProjectSchema:
             "domain": self.domain,
             "canvas": self.canvas,
             "repo": self.repo,
+            "repos": dict(self.repos),
             "configFile": self.config_file,
             "legacyMode": self.legacy_mode,
             "paths": {
@@ -977,7 +989,21 @@ def load_schema(vault_root: Path) -> ProjectSchema:
         locale = str(fm.get("locale") or schema_block.get("locale") or "en").strip().lower()
         domain = str(fm.get("domain") or schema_block.get("domain") or "general").strip()
         canvas = fm.get("canvas") or schema_block.get("canvas")
+        raw_repos = fm.get("repos") or schema_block.get("repos") or {}
+        repos: dict[str, str] = {}
+        if isinstance(raw_repos, dict):
+            for rk, rv in raw_repos.items():
+                if rk and rv and str(rv).strip():
+                    repos[str(rk).strip()] = str(rv).strip()
+        elif isinstance(raw_repos, list):
+            for idx, rv in enumerate(raw_repos, 1):
+                if rv and str(rv).strip():
+                    p_str = str(rv).strip()
+                    alias = Path(p_str).name or f"repo-{idx}"
+                    repos[alias] = p_str
         repo = fm.get("repo") or schema_block.get("repo")
+        if not repo and repos:
+            repo = next(iter(repos.values()))
 
         raw_paths = schema_block.get("paths") or {}
         wiki_path = str(raw_paths.get("wiki", "wiki")).strip("/")
@@ -1023,6 +1049,7 @@ def load_schema(vault_root: Path) -> ProjectSchema:
             domain=domain,
             canvas=str(canvas) if canvas else None,
             repo=str(repo).strip() if repo else None,
+            repos=repos,
             config_file="Project.md",
             paths=paths,
             types=types,

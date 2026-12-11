@@ -463,13 +463,28 @@ def main(argv: list[str] | None = None) -> int:
                         print(notice)
                     return 0
             elif args.wiki_command == "install-hook":
-                repo_path = resolve_repo_path(pm.vault, pm.schema.repo, args.repo)
-                if repo_path is None:
-                    raise ValueError(
-                        "No linked Git repository found. Set 'repo' in Project.md/Tools/project.json or pass --repo <path>."
-                    )
                 obpm_bin = shutil.which("obpm") or sys.argv[0]
-                result = install_post_commit_hook(repo_path, pm.vault, obpm_bin=obpm_bin)
+                if args.repo:
+                    repo_path = resolve_repo_path(pm.vault, pm.schema.repo, args.repo, pm.schema.repos)
+                    if repo_path is None:
+                        raise ValueError(f"Linked Git repository not found: {args.repo}")
+                    result = install_post_commit_hook(repo_path, pm.vault, obpm_bin=obpm_bin)
+                else:
+                    all_cfg = pm.schema.all_repos()
+                    installed_list = []
+                    seen_dirs: set[Path] = set()
+                    for alias, r_raw in all_cfg.items():
+                        rp = resolve_repo_path(pm.vault, r_raw, None, pm.schema.repos)
+                        if rp is not None and rp not in seen_dirs:
+                            seen_dirs.add(rp)
+                            res_one = install_post_commit_hook(rp, pm.vault, obpm_bin=obpm_bin)
+                            res_one["alias"] = alias
+                            installed_list.append(res_one)
+                    if not installed_list:
+                        raise ValueError(
+                            "No linked Git repository found. Set 'repo' or 'repos' in Project.md or pass --repo <path>."
+                        )
+                    result = installed_list[0] if len(installed_list) == 1 else {"repos": installed_list, **installed_list[0]}
             else:
                 parser.error(f"Unhandled wiki command: {args.wiki_command}")
                 return 2

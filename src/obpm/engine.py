@@ -57,6 +57,7 @@ class VaultPM:
         self.vault = Path(vault_root).expanduser().resolve()
         self.schema: ProjectSchema = load_schema(self.vault)
         self._lock_depth = 0
+        self._healing = False
 
     @contextmanager
     def locked(self):
@@ -84,61 +85,59 @@ class VaultPM:
 
     def _self_heal_if_needed(self) -> int:
         """Fast in-memory check that silently heals manual Obsidian UI edits (0 writes when clean)."""
-        if self.schema.legacy_mode or self._lock_depth > 0:
+        if self.schema.legacy_mode or self._lock_depth > 0 or self._healing:
             return 0
-        notes = self.notes()
-        needs_shadow_fix = False
-        needs_rollup_check = False
-        active_by_path = {p: f for p, f, _, _ in notes if not f.get("archived")}
+        self._healing = True
+        try:
+            notes = self.notes()
+            needs_shadow_fix = False
+            needs_rollup_check = False
+            active_pairs = [(p, f) for p, f, _, _ in notes if not f.get("archived")]
 
-        for path, fields, _, _ in notes:
-            spec = self.schema.type_for_note(fields)
-            if not spec:
-                continue
-            expected_stage = self.stage_of(fields)
-            if fields.get("role") != spec.role or fields.get("stage") != expected_stage:
-                needs_shadow_fix = True
-            if spec.wiki_sync and expected_stage == "terminal" and fields.get("wikiSync") is None:
-                needs_shadow_fix = True
-            if spec.role == "container" and spec.rollup and not fields.get("archived") and expected_stage != "terminal":
-                active_pairs = list(active_by_path.items())
-                children = self._direct_rollup_children(path, fields, spec, active_pairs)
-                if children:
-                    vals = [
-                        100
-                        if self.stage_of(r) == "terminal"
-                        else (int(r.get("progress") or 0) if self.role_of(r) == "container" else 0)
-                        for r in children
-                    ]
-                    if fields.get("progress") != round(sum(vals) / len(vals)):
+            for path, fields, _, _ in notes:
+                spec = self.schema.type_for_note(fields)
+                if not spec:
+                    continue
+                expected_stage = self.stage_of(fields)
+                if fields.get("role") != spec.role or fields.get("stage") != expected_stage:
+                    needs_shadow_fix = True
+                if spec.wiki_sync and expected_stage == "terminal" and fields.get("wikiSync") is None:
+                    needs_shadow_fix = True
+                if spec.role == "container" and spec.rollup and not fields.get("archived"):
+                    children = self._direct_rollup_children(path, fields, spec, active_pairs)
+                    expected_pct, finished, _, scoped_total = self._compute_container_progress(fields, spec, children)
+                    if expected_pct is not None and fields.get("progress") != expected_pct:
                         needs_rollup_check = True
-                    if all(self.stage_of(r) == "terminal" for r in children) and expected_stage != "review":
+                    if expected_stage != "terminal" and scoped_total > 0 and finished == scoped_total and expected_stage != "review":
                         needs_rollup_check = True
 
-        if not needs_shadow_fix and not needs_rollup_check:
-            return 0
+            if not needs_shadow_fix and not needs_rollup_check:
+                return 0
 
-        healed = 0
-        if needs_shadow_fix:
-            with self.locked():
-                for path, fields, body, previous in self.notes():
-                    spec = self.schema.type_for_note(fields)
-                    if not spec:
-                        continue
-                    expected_stage = self.stage_of(fields)
-                    new_fields = dict(fields)
-                    new_fields["role"] = spec.role
-                    new_fields["stage"] = expected_stage
-                    if spec.wiki_sync and expected_stage == "terminal" and new_fields.get("wikiSync") not in ("synced", "not-needed"):
-                        new_fields["wikiSync"] = "pending"
-                    if new_fields != fields:
-                        write_note_atomic(self.vault, path, new_fields, body, previous=previous)
-                        healed += 1
-        if needs_rollup_check or healed > 0:
-            res = self.rollup_all()
-            healed += res["updatedContainers"]
-            self._refresh_views_safe()
-        return healed
+            healed = 0
+            if needs_shadow_fix:
+                with self.locked():
+                    for path, fields, body, previous in self.notes():
+                        spec = self.schema.type_for_note(fields)
+                        if not spec:
+                            continue
+                        expected_stage = self.stage_of(fields)
+                        new_fields = dict(fields)
+                        new_fields["role"] = spec.role
+                        new_fields["stage"] = expected_stage
+                        if spec.wiki_sync and expected_stage == "terminal" and new_fields.get("wikiSync") not in ("synced", "not-needed"):
+                            new_fields["wikiSync"] = "pending"
+                        if new_fields != fields:
+                            write_note_atomic(self.vault, path, new_fields, body, previous=previous)
+                            healed += 1
+            if needs_rollup_check or healed > 0:
+                res = self.rollup_all()
+                healed += res["updatedContainers"]
+                if healed > 0:
+                    self._refresh_views_safe()
+            return healed
+        finally:
+            self._healing = False
 
     # ------------------------------------------------------------------
     # Reading & querying
@@ -900,45 +899,87 @@ class VaultPM:
                 children.append(row)
         return children
 
-    def _rollup_container(self, container_ref: str) -> dict[str, Any] | None:
-        notes = self.notes()
+    NEGATIVE_TERMINAL = {"cancelled", "rejected", "superseded"}
+
+    def _compute_container_progress(
+        self,
+        c_fields: dict[str, Any],
+        spec: TypeSpec,
+        children: list[dict[str, Any]],
+    ) -> tuple[int | None, int, int, int]:
+        """Compute (expected_progress, finished_count, active_count, scoped_total) for a container."""
+        stage = self.stage_of(c_fields)
+        status_lower = str(c_fields.get("status") or "").strip().lower()
+        if stage == "terminal":
+            if status_lower not in self.NEGATIVE_TERMINAL:
+                return 100, len(children), 0, len(children)
+            return c_fields.get("progress"), 0, 0, len(children)
+
+        if not children:
+            return c_fields.get("progress"), 0, 0, 0
+
+        # Exclude parked unstarted items (e.g. `backlog` tickets) when committed work exists on the container
+        committed = [
+            row for row in children if not (self.role_of(row) == "item" and self.stage_of(row) == "unstarted")
+        ]
+        scoped = committed or children
+        total = len(scoped)
+        finished = sum(1 for row in scoped if self.stage_of(row) == "terminal")
+        active = sum(1 for row in scoped if self.stage_of(row) in ("active", "review"))
+        progress_values = [
+            100
+            if self.stage_of(row) == "terminal"
+            else (int(row.get("progress") or 0) if self.role_of(row) == "container" else 0)
+            for row in scoped
+        ]
+        return round(sum(progress_values) / total), finished, active, total
+
+    def _rollup_container(
+        self,
+        container_ref: str,
+        notes: list[tuple[Path, dict[str, Any], str, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        all_notes = self.notes() if notes is None else notes
         try:
-            c_path, c_fields, c_body, c_prev = self.find(container_ref, notes)
+            c_path, c_fields, c_body, c_prev = self.find(container_ref, all_notes)
         except ValueError:
             return None
         spec = self.schema.type_for_note(c_fields)
         if not spec or spec.role != "container" or not spec.rollup:
             return None
-        if c_fields.get("archived") or self.stage_of(c_fields) == "terminal":
+        if c_fields.get("archived"):
             return None
 
-        active_pairs = [(p, row) for p, row, _, _ in notes if not row.get("archived")]
+        current_stage = self.stage_of(c_fields)
+        if current_stage == "terminal":
+            status_lower = str(c_fields.get("status") or "").strip().lower()
+            if status_lower not in self.NEGATIVE_TERMINAL and c_fields.get("progress") != 100:
+                c_fields["role"] = spec.role
+                c_fields["stage"] = "terminal"
+                c_fields["progress"] = 100
+                c_fields["updated"] = utc_now()
+                write_note_atomic(self.vault, c_path, c_fields, c_body, previous=c_prev)
+                return c_fields
+            return None
+
+        active_pairs = [(p, row) for p, row, _, _ in all_notes if not row.get("archived")]
         children = self._direct_rollup_children(c_path, c_fields, spec, active_pairs)
         if not children:
             return None
 
-        total = len(children)
-        finished = sum(1 for row in children if self.stage_of(row) == "terminal")
-        active = sum(1 for row in children if self.stage_of(row) in ("active", "review"))
-        # Weighted progress: containers contribute their own progress, terminal children count as 100%
-        progress_values = [
-            100
-            if self.stage_of(row) == "terminal"
-            else (int(row.get("progress") or 0) if self.role_of(row) == "container" else 0)
-            for row in children
-        ]
-        new_progress = round(sum(progress_values) / total)
+        new_progress, finished, active, total = self._compute_container_progress(c_fields, spec, children)
+        if new_progress is None:
+            return None
 
         original = dict(c_fields)
         c_fields["role"] = spec.role
         c_fields["progress"] = new_progress
-        current_stage = self.stage_of(c_fields)
 
         has_container_parent = False
         parent_ref = c_fields.get("parent") or c_fields.get("parentPlanId")
         if parent_ref:
             try:
-                _, pf, _, _ = self.find(str(parent_ref), notes)
+                _, pf, _, _ = self.find(str(parent_ref), all_notes)
                 has_container_parent = self.role_of(pf) == "container"
             except ValueError:
                 pass
@@ -999,14 +1040,16 @@ class VaultPM:
             # Multi-pass bottom-up convergence (max 4 passes covers any realistic hierarchy)
             for _ in range(4):
                 pass_updates = 0
-                for path, fields, _, _ in self.notes():
+                pass_notes = self.notes()
+                for idx, (path, fields, _, _) in enumerate(pass_notes):
                     spec = self.schema.type_for_note(fields)
                     if not spec or spec.role != "container" or not spec.rollup or fields.get("archived"):
                         continue
                     before = (fields.get("status"), fields.get("stage"), fields.get("progress"))
-                    res = self._rollup_container(wiki_link(path))
+                    res = self._rollup_container(wiki_link(path), notes=pass_notes)
                     if res is not None and (res.get("status"), res.get("stage"), res.get("progress")) != before:
                         pass_updates += 1
+                        pass_notes[idx] = (path, res, pass_notes[idx][2], pass_notes[idx][3])
                 updated += pass_updates
                 if pass_updates == 0:
                     break
@@ -1548,27 +1591,33 @@ class VaultPM:
 
             if spec.role == "container" and spec.rollup and self.stage_of(fields) != "terminal":
                 children = self._direct_rollup_children(path, fields, spec, active)
-                if children:
-                    vals = [
-                        100
-                        if self.stage_of(r) == "terminal"
-                        else (int(r.get("progress") or 0) if self.role_of(r) == "container" else 0)
-                        for r in children
-                    ]
-                    expected_pct = round(sum(vals) / len(vals))
-                    if fields.get("progress") != expected_pct:
-                        rollup_drift.append(
-                            {
-                                **entry,
-                                "progress": fields.get("progress"),
-                                "expectedProgress": expected_pct,
-                            }
-                        )
+                expected_pct, _, _, _ = self._compute_container_progress(fields, spec, children)
+                if expected_pct is not None and fields.get("progress") != expected_pct:
+                    rollup_drift.append(
+                        {
+                            **entry,
+                            "progress": fields.get("progress"),
+                            "expectedProgress": expected_pct,
+                        }
+                    )
 
         broken_links: list[dict[str, str]] = []
         if self.schema.doctor.check_broken_links:
             scan_files: list[Path] = []
-            for top in dict.fromkeys(("Start.md", self.schema.config_file, self.schema.paths.map_file)):
+            for top in dict.fromkeys(
+                (
+                    "Start.md",
+                    self.schema.config_file,
+                    self.schema.paths.map_file,
+                    "Releases.md",
+                    "Tracker.md",
+                    "Activity.md",
+                    "Tickets.md",
+                    "Bugs.md",
+                    "Tech-Specs.md",
+                    "Agentenarbeit.md",
+                )
+            ):
                 p = self.vault / top
                 if p.is_file():
                     scan_files.append(p)
@@ -1596,6 +1645,13 @@ class VaultPM:
             "Start.md",
             self.schema.config_file.split("/")[0],
             self.schema.paths.map_file.split("/")[0],
+            "Tracker.md",
+            "Activity.md",
+            "Activity",
+            "Tickets.md",
+            "Bugs.md",
+            "Tech-Specs.md",
+            "Agentenarbeit.md",
             "AGENTS.md",
             "CLAUDE.md",
             "README.md",
