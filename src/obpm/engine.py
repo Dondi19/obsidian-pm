@@ -1600,6 +1600,7 @@ class VaultPM:
             "CLAUDE.md",
             "README.md",
             "Attachments",
+            "Excalidraw",
             self.schema.paths.wiki.split("/")[0],
             self.schema.paths.inbox.split("/")[0],
             self.schema.paths.templates.split("/")[0],
@@ -1607,6 +1608,8 @@ class VaultPM:
             self.schema.paths.state_dir.split("/")[0],
             *(folder.split("/")[0] for folder in self.schema.scan_folders()),
         }
+        if "release" in self.schema.types:
+            allowed_root_names.add("Releases.md")
         if self.schema.canvas:
             canvas_name = self.schema.canvas.split("/")[0]
             allowed_root_names.add(canvas_name)
@@ -1616,7 +1619,7 @@ class VaultPM:
         stray_root_items = sorted(
             item.name + ("/" if item.is_dir() else "")
             for item in self.vault.iterdir()
-            if not item.name.startswith(".") and item.name not in allowed_root_names
+            if not item.name.startswith(".") and not item.name.startswith("_") and item.name not in allowed_root_names
         )
 
         untitled_re = re.compile(r"^(untitled|unbenannt)\b", re.I)

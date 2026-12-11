@@ -63,7 +63,7 @@ def extract_wikilink_targets(text: str) -> list[str]:
     targets: list[str] = []
     seen: set[str] = set()
     for match in WIKILINK_RE.finditer(stripped):
-        raw_target = match.group(1).strip()
+        raw_target = match.group(1).strip().rstrip("\\").strip()
         if not raw_target:
             continue
         if raw_target not in seen:
